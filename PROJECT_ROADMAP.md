@@ -1,0 +1,1176 @@
+# VaporMic --- Project Implementation Roadmap
+
+> **Status:** Planning\
+> **Implementation status:** No implementation work has been started as
+> part of this roadmap.\
+> **Working rule:** Preserve the existing architecture, avoid
+> unnecessary rewrites, fix critical defects before dependent features,
+> and complete work in small, testable tasks. Do not begin coding until
+> this roadmap is approved.
+
+## 1. Project Overview
+
+VaporMic is an anonymous, self-destructing voice-message application.
+
+A sender records a voice message in the browser, previews it, uploads
+it, and receives a shareable recipient link. A recipient opens the link
+and listens to the message. The intended product behavior is that a
+message can be played only once, can be manually destroyed by its
+sender, and expires after 24 hours.
+
+The current implementation provides the main recording, upload,
+link-sharing, and playback journey. The roadmap focuses on making the
+existing journey reliable and secure, enforcing the message lifecycle on
+the backend, and preparing the application for production without
+replacing its core architecture.
+
+### Roadmap principles
+
+-   [ ] Preserve the React/Vite frontend and Express/MongoDB backend.
+-   [ ] Avoid a broad rewrite or introducing unnecessary architectural
+    layers.
+-   [ ] Fix file-path, audio-format, startup, and error-handling defects
+    before building lifecycle and security features on top of them.
+-   [ ] Make the backend authoritative for playback, destruction, and
+    expiry.
+-   [ ] Keep the product anonymous; use capability-based access rather
+    than requiring user accounts.
+-   [ ] Add automated tests alongside the features they protect.
+-   [ ] Treat scaling work as measurement-driven, not as a prerequisite
+    for the initial reliable release.
+
+## 2. Existing Architecture
+
+### High-level request and data flow
+
+``` text
+React + Vite client
+       |
+       | REST API requests / audio upload
+       v
+Express server
+       |
+       +---- MongoDB (note metadata and lifecycle fields)
+       |
+       +---- Local filesystem (audio files in server/uploads/)
+```
+
+### Frontend
+
+-   **Framework/build:** React 19 with Vite.
+-   **Routing:** React Router.
+-   **Styling:** Tailwind CSS and project CSS.
+-   **Sender flow:** `client/src/pages/Home.jsx`
+    -   Captures audio with the browser's MediaRecorder API.
+    -   Displays recording progress/waveform and a timer.
+    -   Supports preview, reset, upload, and copying/sharing the
+        generated link.
+-   **Recipient flow:** `client/src/pages/Listen.jsx`
+    -   Reads the note ID from the route.
+    -   Verifies note availability through the API.
+    -   Streams audio and provides playback controls.
+    -   Sends a destruction request when playback ends.
+-   **Application shell:** `client/src/App.jsx`
+    -   Routes `/` to the sender page and `/listen/:id` to the recipient
+        page.
+    -   Includes the shared header/footer.
+-   **Shared UI:** `client/src/components/Header.jsx`.
+-   **Styles:** `client/src/index.css`; `client/src/App.css` appears
+    unused in the supplied source.
+
+### Backend
+
+-   **Server entry point:** `server/src/server.js`
+    -   Configures Express, CORS, request parsing, routes, health
+        endpoint, error handling, cleanup scheduling, and server
+        listening.
+-   **Database connection:** `server/src/config/db.js`
+    -   Connects to MongoDB through Mongoose.
+-   **Routes:** `server/src/routes/noteRoutes.js`
+    -   Creates notes, returns note metadata, streams audio, and
+        destroys notes.
+-   **Controller:** `server/src/controllers/noteController.js`
+    -   Creates note records, checks note availability, streams files,
+        and handles destruction.
+-   **Upload middleware:** `server/src/middleware/upload.js`
+    -   Uses Multer disk storage and applies upload filtering and a 25
+        MB size limit.
+-   **Model:** `server/src/models/Note.js`
+    -   Stores the custom note ID, file path, duration, listened flag,
+        and creation/expiry metadata.
+-   **Audio storage:** `server/uploads/`.
+
+### Current stack
+
+-   Frontend: React, Vite, React Router DOM, Tailwind CSS, Lucide React.
+-   Backend: Node.js, Express, Mongoose, MongoDB, Multer, Nanoid, CORS,
+    Dotenv.
+-   Development tooling includes concurrently, nodemon, and Oxlint.
+
+The roadmap does not replace this stack.
+
+## 3. Completed Features
+
+The following features are present in the supplied source. "Completed"
+here means that the feature has an implementation in the current code;
+it does not mean that every production or security requirement around it
+has been verified.
+
+-   [x] React/Vite application structure and frontend entry point.
+-   [x] Client-side routes for the home page and `/listen/:id`.
+-   [x] Shared header and basic application layout.
+-   [x] Browser microphone capture using `getUserMedia` and
+    `MediaRecorder`.
+-   [x] Recording timer and waveform/analyser visualization.
+-   [x] Audio preview and playback controls on the sender page.
+-   [x] Reset/record-again flow.
+-   [x] FormData-based audio upload flow.
+-   [x] Backend note-creation endpoint.
+-   [x] Generation of a custom share ID and recipient path.
+-   [x] MongoDB note model and persistence through Mongoose.
+-   [x] Metadata lookup endpoint.
+-   [x] Audio streaming endpoint with basic HTTP Range support.
+-   [x] Recipient-side audio player and playback controls.
+-   [x] Frontend request to destroy a note after the audio element
+    reports playback completion.
+-   [x] Manual-destruction endpoint exists in the backend API surface.
+-   [x] A 24-hour TTL index is defined for note metadata.
+-   [x] Basic upload-size and MIME-type filtering through Multer.
+-   [x] Basic health endpoint and server error/404 handling.
+-   [x] Development proxy for `/api` requests through Vite.
+-   [x] Environment example file is present.
+
+## 4. Incomplete, Broken, or Missing Features
+
+### 4.1 Partially implemented or not yet reliably enforced
+
+-   [ ] **One-time playback:** `isListened` is checked but is not set to
+    `true` in the supplied controller flow. A note can therefore be
+    requested/streamed more than once before it is destroyed.
+-   [ ] **Manual destruction authorization:** The destruction route
+    exists, but there is no separate sender-only secret/capability
+    protecting it.
+-   [ ] **24-hour expiry:** MongoDB TTL can remove metadata, but it does
+    not remove the corresponding audio file from disk.
+-   [ ] **Upload validation:** MIME filtering exists, but the supplied
+    implementation does not establish that the uploaded bytes genuinely
+    match the claimed content type.
+-   [ ] **Audio format handling:** The browser may select different
+    MediaRecorder MIME types, while the upload filename and server
+    response content type are hardcoded to WebM.
+-   [ ] **HTTP Range handling:** Basic streaming support exists, but
+    malformed and edge-case Range requests need validation and tests.
+-   [ ] **Database startup:** The server starts listening without
+    awaiting successful database connection readiness.
+-   [ ] **Error handling and file cleanup:** Some failure paths can
+    leave files behind or remove metadata even when file deletion fails.
+-   [ ] **CORS:** An origin allowlist is present, but CORS is not
+    authentication or authorization.
+
+### 4.2 Known broken behavior
+
+-   [ ] **Upload/cleanup directory mismatch:** Upload middleware
+    resolves files under `server/uploads`, while the static mount and
+    hourly cleanup in `server.js` resolve `server/src/uploads`. This
+    causes cleanup to target the wrong directory.
+-   [ ] **Public static audio exposure:** The current static uploads
+    mount should be removed; audio should be accessed only through the
+    controlled streaming route.
+-   [ ] **Physical-file expiry cleanup:** The TTL index can delete
+    MongoDB records without deleting their audio files, leaving orphaned
+    files on disk.
+
+### 4.3 Missing capabilities
+
+-   [ ] Atomic backend enforcement of a single independent playback
+    session.
+-   [ ] Session-bound streaming that permits multiple Range requests
+    from the same playback session.
+-   [ ] A clearly defined interrupted-playback/resume policy.
+-   [ ] Backend-owned and recoverable destruction/lifecycle handling.
+-   [ ] Reliable file expiry and orphan-file recovery.
+-   [ ] Separate recipient and sender capabilities for anonymous access
+    control.
+-   [ ] Rate limiting for sensitive API operations.
+-   [ ] Stronger content/resource validation, including duration limits.
+-   [ ] End-to-end encryption (E2EE). No encryption/decryption
+    implementation was found in the supplied source; current
+    encryption/zero-knowledge claims are not supported by that
+    implementation.
+-   [ ] Automated backend, frontend, concurrency, and end-to-end tests.
+-   [ ] Production configuration, deployment/operations documentation,
+    monitoring, and load testing.
+-   [ ] Object storage and multi-instance support, if later justified by
+    measured scale.
+
+**Important scope note:** The audit was based on the supplied source
+tree. No live runtime, database, network, deployment, or load tests were
+performed during that source review.
+
+## 5. Prioritized Implementation Tasks
+
+Complete tasks in the order shown. Each task is intentionally scoped as
+a small unit of work. Do not skip ahead to a task whose prerequisites
+have not passed.
+
+### Phase 0 --- Preparation and baseline
+
+#### Task 0.1 --- Verify the existing application baseline
+
+**Purpose:** Establish what currently installs, starts, builds, and
+works before changing code.
+
+**Files to inspect:** - `package.json` - `client/package.json` -
+`server/package.json` - `client/vite.config.js` -
+`server/.env.example` - Relevant existing frontend/backend source files.
+
+**Work:** - \[ \] Install dependencies using the project's existing
+package setup. - \[ \] Start the frontend and backend. - \[ \] Verify
+MongoDB connectivity. - \[ \] Run the existing build and lint commands,
+if configured. - \[ \] Exercise a baseline record → preview → upload →
+open link → play flow. - \[ \] Record existing errors and behavior
+before fixes.
+
+**Testing/verification:** - \[ \] Frontend starts successfully. - \[ \]
+Backend starts successfully when MongoDB is available. - \[ \] Existing
+build/lint commands complete or their current failures are recorded. -
+\[ \] A baseline voice note can be created and played, or the exact
+failure is documented.
+
+**Dependencies:** None. This is the starting point.
+
+#### Task 0.2 --- Add backend test infrastructure
+
+**Purpose:** Create an isolated way to test API, database, and file
+operations before changing critical backend behavior.
+
+**Files to create:** - `server/tests/setup.js` -
+`server/tests/noteRoutes.test.js` - `server/vitest.config.js` (or the
+equivalent configuration for the selected test runner).
+
+**Files to modify:** - `server/package.json` - Root `package.json` (only
+if a root-level test command is useful).
+
+**Work:** - \[ \] Add the backend test runner and required test
+dependencies. - \[ \] Configure an isolated test database. - \[ \]
+Configure temporary test storage rather than using real application
+uploads. - \[ \] Add an initial API test proving that the test
+environment can start and clean up.
+
+**Testing/verification:** - \[ \] Tests run independently of the
+development database. - \[ \] Test files and database state are cleaned
+up between tests. - \[ \] A basic route test passes.
+
+**Dependencies:** Task 0.1.
+
+### Phase 1 --- Fix critical backend defects
+
+#### Task 1.1 --- Fix upload, serving, and cleanup directory handling
+
+**Purpose:** Ensure every file operation uses the same canonical storage
+directory and prevent direct public access to uploaded audio.
+
+**Files to modify:** - `server/src/server.js` -
+`server/src/middleware/upload.js` -
+`server/src/controllers/noteController.js` (if needed to centralize path
+handling).
+
+**Work:** - \[ \] Define and consistently use one canonical upload
+directory. - \[ \] Correct the cleanup path so it targets the actual
+upload directory. - \[ \] Remove public static serving of uploaded
+audio. - \[ \] Keep audio access behind the API streaming endpoint.
+
+**Testing/verification:** - \[ \] Upload creates a file in the canonical
+directory. - \[ \] The streaming endpoint can read that file. - \[ \]
+Destruction removes the correct file. - \[ \] Cleanup targets the
+correct directory. - \[ \] Direct static access to an uploaded audio
+file is unavailable.
+
+**Dependencies:** Tasks 0.1 and 0.2.
+
+#### Task 1.2 --- Correct audio MIME type and extension handling
+
+**Purpose:** Preserve the actual audio format selected by the browser
+instead of labeling every upload as WebM.
+
+**Files to modify:** - `client/src/pages/Home.jsx` -
+`server/src/middleware/upload.js` -
+`server/src/controllers/noteController.js` - `server/src/models/Note.js`
+
+**Work:** - \[ \] Send the actual MediaRecorder MIME type with the
+upload. - \[ \] Derive or validate the file extension from the accepted
+format. - \[ \] Store the audio content type in the note record. - \[ \]
+Use the stored content type when streaming. - \[ \] Explicitly define
+supported audio formats and reject unsupported formats.
+
+**Testing/verification:** - \[ \] Test supported WebM uploads. - \[ \]
+Test other supported browser formats such as OGG or MP4 where
+applicable. - \[ \] Confirm stored extension and response content type
+match the actual format. - \[ \] Confirm unsupported formats are
+rejected.
+
+**Dependencies:** Tasks 0.1, 0.2, and 1.1.
+
+#### Task 1.3 --- Make database readiness a startup requirement
+
+**Purpose:** Prevent the server from accepting note requests before
+MongoDB is ready.
+
+**Files to modify:** - `server/src/server.js` -
+`server/src/config/db.js`
+
+**Work:** - \[ \] Await the database connection before starting the HTTP
+listener. - \[ \] Fail startup clearly when the database connection
+cannot be established. - \[ \] Add a readiness check that reflects
+database availability. - \[ \] Add graceful shutdown handling for the
+server and database connection.
+
+**Testing/verification:** - \[ \] Server starts when the database is
+available. - \[ \] Server does not accept normal API traffic before
+database readiness. - \[ \] Startup fails clearly when the database is
+unavailable. - \[ \] Graceful shutdown closes server/database resources.
+
+**Dependencies:** Tasks 0.1 and 0.2.
+
+#### Task 1.4 --- Harden request, stream, and file-operation error handling
+
+**Purpose:** Make malformed requests and file-system failures
+predictable and safe.
+
+**Files to modify:** - `server/src/middleware/upload.js` -
+`server/src/controllers/noteController.js` - `server/src/server.js`
+
+**Work:** - \[ \] Validate malformed, negative, and invalid HTTP Range
+values. - \[ \] Handle stream errors and client disconnects safely. - \[
+\] Normalize upload errors and unexpected controller errors. - \[ \]
+Make file deletion failures visible and recoverable. - \[ \] Avoid
+deleting database metadata when doing so would make a failed file
+deletion impossible to recover.
+
+**Testing/verification:** - \[ \] Test valid, invalid, malformed, and
+unsatisfiable Range requests. - \[ \] Test missing files and stream
+failures. - \[ \] Test upload-size and upload-filter errors. - \[ \]
+Simulate file deletion failure and verify metadata/recovery behavior. -
+\[ \] Verify API error responses are consistent.
+
+**Dependencies:** Tasks 0.2, 1.1, 1.2, and 1.3.
+
+**Phase 1 exit criteria:** - \[ \] Upload, streaming, destruction, and
+cleanup use consistent file paths. - \[ \] Audio content types are
+accurate. - \[ \] The server starts only after database readiness. - \[
+\] Critical file and request error paths are tested.
+
+### Phase 2 --- Enforce the note lifecycle on the backend
+
+#### Task 2.1 --- Define the note lifecycle and interruption policy
+
+**Purpose:** Agree on explicit backend states before implementing
+single-use playback.
+
+**Files to modify:** - `server/src/models/Note.js` -
+`server/src/controllers/noteController.js` -
+`server/src/routes/noteRoutes.js`
+
+**Work:** - \[ \] Define explicit lifecycle states, such as `Available`,
+`Reserved`, `Consumed`, `Destroyed`, and `Expired`. - \[ \] Define valid
+state transitions. - \[ \] Define how a playback session is reserved and
+how long its lease lasts. - \[ \] Define what happens when playback is
+interrupted. - \[ \] Define how the same playback session can
+resume/seek without allowing a different session to claim the note.
+
+**Recommended policy:** Keep a note reserved for the same playback
+session only, with a bounded resume window. Do not silently make a
+partially accessed note available to a different recipient if the strict
+one-time guarantee matters.
+
+**Testing/verification:** - \[ \] Add tests for permitted and forbidden
+lifecycle transitions. - \[ \] Verify that the selected interruption
+policy is unambiguous. - \[ \] Verify that expired/consumed/destroyed
+notes cannot return to the available state.
+
+**Dependencies:** Phase 1 completion.
+
+#### Task 2.2 --- Implement an atomic playback claim
+
+**Purpose:** Ensure that only one independent recipient session can
+claim a note.
+
+**Files to create:** - `server/src/services/playbackService.js`
+
+**Files to modify:** - `server/src/controllers/noteController.js` -
+`server/src/routes/noteRoutes.js` - `server/src/models/Note.js`
+
+**Work:** - \[ \] Implement an atomic database operation to claim an
+available note. - \[ \] Issue a playback-session credential for the
+successful claim. - \[ \] Bind subsequent streaming requests to that
+session. - \[ \] Reject independent claims after a note has been
+reserved. - \[ \] Keep the session lease and lifecycle state consistent.
+
+**Testing/verification:** - \[ \] Run simultaneous claim requests and
+verify only one independent session succeeds. - \[ \] Verify a different
+session is rejected after a successful claim. - \[ \] Verify the owning
+session can continue making authorized requests. - \[ \] Verify database
+state remains consistent under concurrent claims.
+
+**Dependencies:** Task 2.1.
+
+#### Task 2.3 --- Secure streaming for the claimed playback session
+
+**Purpose:** Allow the claimed recipient to stream and seek while
+preventing unrelated sessions from accessing the audio.
+
+**Files to modify:** - `server/src/controllers/noteController.js` -
+`server/src/routes/noteRoutes.js` - `client/src/pages/Listen.jsx`
+
+**Work:** - \[ \] Require a valid playback-session credential for
+streaming. - \[ \] Permit valid Range requests from the same session. -
+\[ \] Reject streaming requests from other sessions. - \[ \] Update the
+recipient page to retain and send its session credential. - \[ \] Handle
+expired or invalid playback sessions in the UI.
+
+**Testing/verification:** - \[ \] Valid claimed session can stream. - \[
+\] Same session can issue multiple Range requests for seeking. - \[ \]
+Different session cannot stream. - \[ \] Invalid/expired credentials are
+rejected. - \[ \] Seeking and playback still work in the browser.
+
+**Dependencies:** Task 2.2.
+
+#### Task 2.4 --- Make completion and destruction backend-controlled and recoverable
+
+**Purpose:** Make destruction an idempotent lifecycle operation with
+safe file/database ordering.
+
+**Files to create:** - `server/src/services/noteLifecycleService.js`
+
+**Files to modify:** - `server/src/controllers/noteController.js` -
+`server/src/routes/noteRoutes.js` - `client/src/pages/Listen.jsx`
+
+**Work:** - \[ \] Centralize lifecycle completion/destruction
+behavior. - \[ \] Treat the browser's `ended` event as a completion
+signal, not as the sole security control. - \[ \] Make repeated
+destruction/completion requests safe and idempotent. - \[ \] Ensure file
+deletion failures can be retried/recovered. - \[ \] Ensure the database
+state and physical file state cannot silently diverge.
+
+**Testing/verification:** - \[ \] Test normal completion. - \[ \] Test
+repeated completion/destruction requests. - \[ \] Test missing files and
+file deletion failures. - \[ \] Verify that a destroyed note cannot be
+streamed. - \[ \] Verify that recovery is possible after a failed
+deletion.
+
+**Dependencies:** Tasks 2.1, 2.2, and 2.3.
+
+#### Task 2.5 --- Implement reliable 24-hour expiry
+
+**Purpose:** Expire notes and delete both metadata and audio files
+reliably.
+
+**Files to create:** - `server/src/services/expiryService.js`
+
+**Files to modify:** - `server/src/models/Note.js` -
+`server/src/server.js` - Related lifecycle/controller code as needed.
+
+**Work:** - \[ \] Use an explicit `expiresAt` field and index. - \[ \]
+Implement an application-managed expiry worker that deletes the audio
+file and then handles the database record safely. - \[ \] Add retry
+behavior for file deletion failures. - \[ \] Do not rely exclusively on
+MongoDB TTL for physical-file cleanup. - \[ \] Remove or migrate the
+existing TTL index carefully so it cannot delete metadata before file
+cleanup has been handled.
+
+**Testing/verification:** - \[ \] Use short test expiry intervals to
+verify expiration. - \[ \] Verify expired notes cannot be played. - \[
+\] Verify both the file and database record are removed. - \[ \]
+Simulate deletion failure and verify retry/recovery. - \[ \] Restart the
+server and verify overdue expiry work is recovered.
+
+**Dependencies:** Tasks 1.1, 1.3, 2.1, and 2.4.
+
+#### Task 2.6 --- Add orphan-file recovery
+
+**Purpose:** Clean up files that no longer have a valid note record
+without deleting active uploads.
+
+**Files to modify:** - `server/src/services/expiryService.js` -
+`server/src/server.js`
+
+**Work:** - \[ \] Scan the canonical upload directory for files not
+referenced by valid note records. - \[ \] Apply a grace period to avoid
+deleting files belonging to in-progress uploads. - \[ \] Integrate
+recovery into a safe scheduled/background process.
+
+**Testing/verification:** - \[ \] An old orphan file is identified and
+removed. - \[ \] A valid note's file is preserved. - \[ \] A
+recent/in-progress upload is preserved. - \[ \] Recovery remains safe
+across server restarts.
+
+**Dependencies:** Tasks 1.1, 2.4, and 2.5.
+
+**Phase 2 exit criteria:** - \[ \] Playback claims are atomic. - \[ \]
+Only the owning playback session can stream or seek. - \[ \]
+Completion/destruction is backend-controlled and recoverable. - \[ \]
+Expiry removes both metadata and physical audio files. - \[ \] Orphan
+recovery is safe.
+
+### Phase 3 --- Anonymous security and authorization
+
+#### Task 3.1 --- Add separate recipient and sender capabilities
+
+**Purpose:** Keep the application anonymous while separating permission
+to listen from permission to destroy.
+
+**Files to create:** - `server/src/services/tokenService.js`
+
+**Files to modify:** - `server/src/models/Note.js` -
+`server/src/controllers/noteController.js` -
+`server/src/routes/noteRoutes.js` - `client/src/pages/Home.jsx`
+
+**Work:** - \[ \] Use cryptographically secure random capabilities. - \[
+\] Keep the recipient capability separate from the sender destruction
+capability. - \[ \] Return the sender destruction secret only when the
+note is created. - \[ \] Store hashes of secrets rather than plaintext
+secrets. - \[ \] Ensure the recipient link does not contain the sender
+destruction secret. - \[ \] Do not introduce mandatory user accounts.
+
+**Testing/verification:** - \[ \] Recipient capability grants only
+recipient permissions. - \[ \] Sender capability grants only sender
+destruction permission. - \[ \] Plaintext sender secrets are not stored
+in MongoDB. - \[ \] Secrets are not exposed in logs or ordinary API
+responses. - \[ \] A recipient cannot derive or use the sender
+destruction capability.
+
+**Dependencies:** Phase 2 completion.
+
+#### Task 3.2 --- Secure sender-initiated destruction
+
+**Purpose:** Require the sender capability for manual destruction.
+
+**Files to modify:** - `server/src/controllers/noteController.js` -
+`server/src/routes/noteRoutes.js` - `client/src/pages/Home.jsx`
+
+**Work:** - \[ \] Require the sender destruction capability on the
+manual-destruction endpoint. - \[ \] Keep sender-initiated destruction
+separate from recipient playback completion. - \[ \] Return safe,
+consistent responses for invalid, missing, or already-used capabilities.
+
+**Testing/verification:** - \[ \] Correct sender capability can destroy
+the note. - \[ \] Wrong or missing capability is rejected. - \[ \]
+Recipient capability alone cannot manually destroy the note. - \[ \]
+Repeated destruction requests are handled safely.
+
+**Dependencies:** Task 3.1 and Phase 2 lifecycle implementation.
+
+#### Task 3.3 --- Add rate limiting
+
+**Purpose:** Reduce abuse of upload, lookup, claim, stream, and
+destruction endpoints.
+
+**Files to create:** - `server/src/middleware/rateLimit.js`
+
+**Files to modify:** - `server/src/server.js` -
+`server/src/routes/noteRoutes.js` - `server/package.json`
+
+**Work:** - \[ \] Add rate limits to upload and note-creation
+requests. - \[ \] Add appropriate limits to metadata lookup and
+playback-claim requests. - \[ \] Protect streaming and destruction
+endpoints without breaking legitimate Range requests. - \[ \] Configure
+limits through a maintainable policy.
+
+**Testing/verification:** - \[ \] Repeated abusive requests are
+limited. - \[ \] Normal note creation and playback remain functional. -
+\[ \] Multiple Range requests from the same authorized playback session
+are not incorrectly blocked. - \[ \] Rate-limit responses are handled by
+the frontend.
+
+**Dependencies:** Tasks 1.4, 2.2, 2.3, and 3.1.
+
+#### Task 3.4 --- Strengthen upload validation and resource limits
+
+**Purpose:** Validate accepted audio inputs and prevent excessive
+resource use.
+
+**Files to modify:** - `server/src/middleware/upload.js` -
+`server/src/controllers/noteController.js` - `client/src/pages/Home.jsx`
+
+**Work:** - \[ \] Define the accepted audio formats explicitly. - \[ \]
+Validate file content where practical rather than trusting MIME headers
+alone. - \[ \] Retain the existing 25 MB limit initially. - \[ \] Add a
+maximum recording-duration policy. - \[ \] Reject empty, unsupported,
+spoofed, or oversized uploads with clear errors.
+
+**Testing/verification:** - \[ \] Valid supported audio uploads are
+accepted. - \[ \] Spoofed MIME types are rejected where detectable. - \[
+\] Empty files are rejected. - \[ \] Oversized files are rejected. - \[
+\] Recordings over the configured duration are rejected. - \[ \]
+Frontend displays validation errors clearly.
+
+**Dependencies:** Tasks 1.2, 1.4, and 4.1.
+
+#### Task 3.5 --- Secure transport and production security configuration
+
+**Purpose:** Ensure production traffic and stored audio access follow
+the intended security model.
+
+**Files to modify:** - `server/src/server.js` - `server/.env.example` -
+`README.md` - Hosting/reverse-proxy configuration, if present.
+
+**Work:** - \[ \] Require HTTPS in production through the
+deployment/reverse-proxy setup. - \[ \] Configure production CORS
+origins. - \[ \] Keep audio private and accessible only through
+controlled routes. - \[ \] Ensure secrets and capability values are not
+logged. - \[ \] Make retention and security claims match the actual
+implementation. - \[ \] Do not claim E2EE or zero-knowledge behavior
+unless it is implemented and verified.
+
+**Testing/verification:** - \[ \] Production traffic uses HTTPS. - \[ \]
+Allowed and disallowed CORS origins behave as configured. - \[ \] Audio
+is not publicly accessible through a static path. - \[ \] Logs do not
+contain raw capabilities or secrets. - \[ \] README and UI claims
+accurately describe the security model.
+
+**Dependencies:** Tasks 1.1, 3.1, 3.2, and 3.4.
+
+**Phase 3 exit criteria:** - \[ \] Anonymous access is
+capability-controlled. - \[ \] Sender and recipient permissions are
+separated. - \[ \] Sensitive endpoints are rate-limited. - \[ \] Upload
+and transport security policies are enforced. - \[ \] Security and
+encryption claims are truthful.
+
+### Phase 4 --- Frontend reliability and lifecycle integration
+
+#### Task 4.1 --- Harden recording and preview behavior
+
+**Purpose:** Make recording reliable across normal, interrupted, and
+error conditions.
+
+**Files to modify:** - `client/src/pages/Home.jsx`
+
+**Work:** - \[ \] Handle microphone permission denial. - \[ \] Handle
+MediaRecorder errors and stop events. - \[ \] Prevent duplicate
+start/stop operations. - \[ \] Release microphone tracks and audio
+resources when no longer needed. - \[ \] Revoke temporary object URLs
+when appropriate. - \[ \] Keep reset and record-again behavior
+consistent.
+
+**Testing/verification:** - \[ \] Test short and normal recordings. - \[
+\] Test repeated record/stop/reset cycles. - \[ \] Test microphone
+permission denial. - \[ \] Test browser/MediaRecorder errors. - \[ \]
+Verify tracks/resources are released.
+
+**Dependencies:** Phase 1 completion; coordinate with Task 3.4 for
+duration policy.
+
+#### Task 4.2 --- Improve upload status and error handling
+
+**Purpose:** Make upload progress and failures understandable and
+prevent duplicate submissions.
+
+**Files to modify:** - `client/src/pages/Home.jsx`
+
+**Work:** - \[ \] Show upload progress/status. - \[ \] Prevent duplicate
+upload submissions. - \[ \] Handle network errors, server errors, and
+rate-limit responses. - \[ \] Provide a safe retry path where the note
+has not already been created. - \[ \] Preserve clear success behavior
+after a note is created.
+
+**Testing/verification:** - \[ \] Test successful upload. - \[ \] Test
+network interruption. - \[ \] Test server-side validation errors. - \[
+\] Test rate-limit response. - \[ \] Verify duplicate submissions do not
+create unintended duplicate notes.
+
+**Dependencies:** Tasks 1.2, 1.4, 3.3, and 3.4.
+
+#### Task 4.3 --- Integrate the recipient UI with the playback lifecycle
+
+**Purpose:** Make the recipient experience accurately reflect backend
+session and lifecycle states.
+
+**Files to modify:** - `client/src/pages/Listen.jsx`
+
+**Work:** - \[ \] Integrate playback claim and session credential
+handling. - \[ \] Handle available, reserved, consumed, destroyed,
+expired, and invalid states. - \[ \] Support seeking within the same
+authorized session. - \[ \] Display clear errors for rejected or expired
+sessions. - \[ \] Coordinate completion signaling with the backend
+lifecycle service.
+
+**Testing/verification:** - \[ \] Test first-time recipient flow. - \[
+\] Test second independent recipient attempt. - \[ \] Test same-session
+seeking. - \[ \] Test interrupted playback and resume policy. - \[ \]
+Test consumed, destroyed, expired, and invalid note states.
+
+**Dependencies:** Tasks 2.1--2.5 and 3.1.
+
+#### Task 4.4 --- Update sender messaging and security claims
+
+**Purpose:** Explain the sender's capabilities and the actual
+privacy/security behavior accurately.
+
+**Files to modify:** - `client/src/pages/Home.jsx` -
+`client/src/components/Header.jsx` - `client/src/index.css` - Relevant
+README content.
+
+**Work:** - \[ \] Explain the recipient link and separate sender
+destruction credential. - \[ \] Explain expiry and playback behavior
+accurately. - \[ \] Remove unsupported "Encrypting & Storing Note",
+E2EE, or zero-knowledge claims unless the corresponding functionality
+has been implemented and verified. - \[ \] Keep the UI consistent with
+the actual backend lifecycle.
+
+**Testing/verification:** - \[ \] Verify sender sees the correct
+recipient link and destruction credential. - \[ \] Verify no sender
+secret is embedded in the recipient link. - \[ \] Verify user-facing
+lifecycle/security statements match backend behavior.
+
+**Dependencies:** Tasks 3.1, 3.2, 3.5, and 4.2.
+
+**Phase 4 exit criteria:** - \[ \] Recording and preview resource
+handling is reliable. - \[ \] Upload progress and errors are clear. - \[
+\] Recipient UI follows backend lifecycle states. - \[ \] Sender
+messaging reflects the real security model.
+
+### Phase 5 --- Quality assurance
+
+#### Task 5.1 --- Complete backend lifecycle and validation tests
+
+**Files to create:** - `server/tests/noteCreation.test.js` -
+`server/tests/noteAccess.test.js` -
+`server/tests/noteDestruction.test.js` -
+`server/tests/noteExpiry.test.js` -
+`server/tests/uploadValidation.test.js`
+
+**Work:** - \[ \] Cover note creation and metadata. - \[ \] Cover
+recipient access and playback session authorization. - \[ \] Cover
+sender destruction authorization. - \[ \] Cover expiry and physical file
+deletion. - \[ \] Cover upload validation and resource limits.
+
+**Testing/verification:** - \[ \] All backend test suites pass against
+an isolated test database and temporary storage. - \[ \] Failure paths
+and cleanup are asserted, not just successful responses.
+
+**Dependencies:** Phases 1--4.
+
+#### Task 5.2 --- Add concurrency tests
+
+**Files to create:** - `server/tests/concurrentPlayback.test.js` -
+`server/tests/concurrentDestruction.test.js`
+
+**Work:** - \[ \] Test simultaneous playback claims. - \[ \] Test Range
+requests from the owning session. - \[ \] Test competing destruction and
+completion requests. - \[ \] Test expiry racing with
+playback/destruction where applicable.
+
+**Testing/verification:** - \[ \] Only one independent playback session
+can claim a note. - \[ \] Same-session Range requests work. - \[ \]
+Competing lifecycle operations leave a consistent final state. - \[ \]
+No test produces an orphaned or prematurely deleted file.
+
+**Dependencies:** Tasks 2.2--2.6 and 3.2.
+
+#### Task 5.3 --- Add frontend end-to-end tests
+
+**Files/directories to create:** - `client/tests/` (add end-to-end tests
+and configuration).
+
+**Work:** - \[ \] Test sender recording/upload journey. - \[ \] Test
+recipient opening and playback journey. - \[ \] Test one-time playback
+behavior. - \[ \] Test sender destruction and expiry states. - \[ \]
+Test common error states.
+
+**Testing/verification:** - \[ \] Full sender-to-recipient journey
+passes in the test environment. - \[ \] Tests verify both visible UI
+behavior and expected API interactions.
+
+**Dependencies:** Tasks 4.1--4.4 and stable backend behavior from Phases
+1--3.
+
+#### Task 5.4 --- Cross-browser verification and documentation update
+
+**Files to modify:** - `README.md` - Relevant testing documentation.
+
+**Work:** - \[ \] Verify recording and playback in supported desktop
+browsers. - \[ \] Verify supported MediaRecorder formats. - \[ \] Verify
+seeking/Range behavior. - \[ \] Document tested browser support and
+known limitations.
+
+**Testing/verification:** - \[ \] Record results for each supported
+browser. - \[ \] Confirm documented support matches actual test results.
+
+**Dependencies:** Tasks 1.2, 2.3, and 5.1--5.3.
+
+**Phase 5 exit criteria:** - \[ \] Backend, concurrency, and end-to-end
+tests pass. - \[ \] Critical lifecycle and authorization behavior is
+covered. - \[ \] Supported browser behavior is documented.
+
+### Phase 6 --- Production readiness
+
+#### Task 6.1 --- Validate production configuration
+
+**Files to modify:** - `server/.env.example` - `README.md` -
+Provider-specific deployment configuration, if present.
+
+**Work:** - \[ \] Document required environment variables. - \[ \]
+Validate required configuration at startup. - \[ \] Configure production
+origins, database, and storage paths. - \[ \] Separate development and
+production settings.
+
+**Testing/verification:** - \[ \] Verify startup with a clean
+production-like environment. - \[ \] Verify missing/invalid required
+configuration fails clearly. - \[ \] Verify no secrets are committed to
+the repository.
+
+**Dependencies:** Phases 1 and 3.
+
+#### Task 6.2 --- Configure HTTPS and private audio delivery
+
+**Files to modify:** - `server/src/server.js` - Reverse-proxy/hosting
+configuration. - Deployment documentation.
+
+**Work:** - \[ \] Configure HTTPS at the hosting/reverse-proxy layer. -
+\[ \] Ensure audio is delivered through authorized streaming routes
+only. - \[ \] Configure appropriate response/cache headers for private,
+self-destructing audio.
+
+**Testing/verification:** - \[ \] Verify HTTPS delivery. - \[ \] Verify
+unauthorized direct file access is blocked. - \[ \] Verify cache
+behavior does not undermine the intended privacy/lifecycle behavior.
+
+**Dependencies:** Tasks 1.1 and 3.5.
+
+#### Task 6.3 --- Add basic monitoring and operational health information
+
+**Files to create:** - `server/src/middleware/requestLogger.js` -
+`server/src/services/healthService.js`
+
+**Files to modify:** - `server/src/server.js`
+
+**Work:** - \[ \] Add structured request/error logging. - \[ \] Avoid
+logging raw capabilities, secrets, or sensitive audio information. - \[
+\] Report database and storage health. - \[ \] Monitor errors, storage
+usage, and database availability.
+
+**Testing/verification:** - \[ \] Verify useful request/error logs are
+emitted. - \[ \] Verify secrets are not present in logs. - \[ \] Verify
+health information reflects database/storage availability. - \[ \]
+Verify monitoring failures do not expose sensitive details.
+
+**Dependencies:** Tasks 1.3, 3.5, and 6.1.
+
+#### Task 6.4 --- Write deployment and operations documentation
+
+**Files to create:** - `docs/deployment.md` - `docs/operations.md`
+
+**Work:** - \[ \] Document clean deployment from required environment
+variables. - \[ \] Document database and file-storage requirements. - \[
+\] Document lifecycle/expiry behavior and recovery. - \[ \] Document
+health checks, logs, storage monitoring, and operational recovery.
+
+**Testing/verification:** - \[ \] Follow the deployment guide from a
+clean environment. - \[ \] Verify operational instructions against the
+running application. - \[ \] Confirm documented configuration matches
+the actual deployment.
+
+**Dependencies:** Tasks 6.1--6.3 and Phase 5 completion.
+
+**Phase 6 exit criteria:** - \[ \] Production configuration is
+validated. - \[ \] HTTPS and private audio delivery are configured. - \[
+\] Basic monitoring is available. - \[ \] Deployment and operations
+procedures are documented and tested.
+
+### Phase 7 --- Measurement-driven scaling
+
+#### Task 7.1 --- Measure performance and capacity
+
+**Files/directories to create:** - `server/tests/load/` -
+`docs/performance.md`
+
+**Work:** - \[ \] Create load scenarios for note creation, metadata
+lookup, playback claims, streaming, and destruction. - \[ \] Test
+example concurrency levels of 10, 25, 50, and 100 users. - \[ \] Measure
+response times, error rates, CPU, memory, database load, network
+throughput, and disk usage. - \[ \] Document bottlenecks and measured
+limits; do not treat the example levels as capacity guarantees.
+
+**Testing/verification:** - \[ \] Run repeatable load tests in a
+controlled environment. - \[ \] Record results and test environment
+details. - \[ \] Identify whether the current local-disk/single-instance
+architecture is sufficient for the observed workload.
+
+**Dependencies:** Phase 6 completion.
+
+#### Task 7.2 --- Introduce object storage only if measurements justify it
+
+**Files to create:** - `server/src/services/storageService.js` - A
+provider-specific storage adapter, if required.
+
+**Files to modify:** - `server/src/controllers/noteController.js` -
+`server/src/services/noteLifecycleService.js` -
+`server/src/services/expiryService.js`
+
+**Work:** - \[ \] Introduce a storage abstraction only if measured needs
+justify it. - \[ \] Preserve the existing application/API
+architecture. - \[ \] Support upload, authorized streaming/Range
+requests, deletion, and expiry through the storage service. - \[ \]
+Handle provider failures and retry/recovery.
+
+**Testing/verification:** - \[ \] Test upload and playback through the
+selected storage provider. - \[ \] Test Range requests. - \[ \] Test
+deletion and expiry. - \[ \] Test storage-provider failures and
+recovery.
+
+**Dependencies:** Task 7.1 and evidence that local storage is a limiting
+factor.
+
+#### Task 7.3 --- Add multi-instance support only if needed
+
+**Files to modify:** - `server/src/server.js` -
+Playback/lifecycle/expiry services. - Rate-limit configuration and
+storage integration as required.
+
+**Work:** - \[ \] Use shared storage across instances. - \[ \] Ensure
+playback claims remain atomic across instances. - \[ \] Ensure
+expiry/cleanup work is coordinated across instances. - \[ \] Use
+distributed rate limiting if required. - \[ \] Avoid relying on
+process-local state for cross-instance correctness.
+
+**Testing/verification:** - \[ \] Run multiple backend instances against
+shared infrastructure. - \[ \] Verify a note cannot be claimed
+independently on two instances. - \[ \] Verify streaming works
+regardless of the serving instance. - \[ \] Verify expiry/cleanup is
+coordinated and idempotent. - \[ \] Verify rate limits apply
+consistently across instances.
+
+**Dependencies:** Task 7.1 and, where justified, Task 7.2.
+
+**Phase 7 exit criteria:** - \[ \] Scaling changes are justified by
+measured bottlenecks. - \[ \] Object storage is added only if needed. -
+\[ \] Multi-instance support is added only if needed and verified.
+
+## 6. Task Dependency Summary
+
+The intended implementation order and key dependencies are:
+
+``` text
+Phase 0: Baseline and test infrastructure
+    |
+    v
+Phase 1: Critical backend fixes
+    |
+    v
+Phase 2: Backend lifecycle and one-time playback
+    |
+    v
+Phase 3: Anonymous capabilities and security
+    |
+    v
+Phase 4: Frontend reliability and lifecycle integration
+    |
+    v
+Phase 5: QA, concurrency, E2E, and browser verification
+    |
+    v
+Phase 6: Production readiness
+    |
+    v
+Phase 7: Measurement-driven scaling
+```
+
+Important task-level dependencies:
+
+-   Task 0.2 provides the test foundation for Phases 1--5.
+-   Tasks 1.1--1.4 must be completed before relying on file handling,
+    streaming, or lifecycle behavior.
+-   Task 2.1 defines lifecycle rules before atomic claims and
+    session-bound streaming are implemented.
+-   Tasks 2.2 and 2.3 are prerequisites for a reliable one-time playback
+    flow.
+-   Task 2.4 builds on the lifecycle and playback-session behavior.
+-   Task 2.5 depends on safe file operations and lifecycle services;
+    Task 2.6 depends on reliable expiry/deletion behavior.
+-   Phase 3 capability authorization builds on the backend lifecycle
+    from Phase 2.
+-   Frontend lifecycle integration in Phase 4 depends on the backend
+    contracts from Phases 2 and 3.
+-   Phase 5 verifies the integrated system and should be completed
+    before production readiness.
+-   Phase 7 follows measurement in Task 7.1; object storage and
+    multi-instance support are conditional, not automatic.
+
+## 7. Testing Requirements --- Overall
+
+Testing should be added with each task, not postponed until the end.
+
+### Backend/API tests
+
+-   [ ] Note creation, metadata retrieval, and invalid IDs.
+-   [ ] Upload size, format, MIME/content validation, and duration
+    limits.
+-   [ ] File-path consistency and private streaming access.
+-   [ ] Valid/invalid HTTP Range requests.
+-   [ ] Database startup/readiness and failure handling.
+-   [ ] Playback-session claim and session-bound streaming.
+-   [ ] Sender-vs-recipient capability authorization.
+-   [ ] Idempotent destruction and file deletion recovery.
+-   [ ] Expiry and orphan-file recovery.
+
+### Concurrency tests
+
+-   [ ] Simultaneous independent playback claims.
+-   [ ] Multiple Range requests from the same session.
+-   [ ] Competing completion/destruction requests.
+-   [ ] Expiry racing with playback or destruction.
+-   [ ] Consistent lifecycle state and physical file state after
+    concurrent operations.
+
+### Frontend tests
+
+-   [ ] Microphone permission success and denial.
+-   [ ] Recording, stopping, preview, reset, and resource cleanup.
+-   [ ] Upload success, progress, duplicate prevention, retry, and
+    failure.
+-   [ ] Recipient claim, playback, pause, seek, interruption, and
+    completion.
+-   [ ] Expired, consumed, destroyed, invalid, and rate-limited states.
+-   [ ] Sender link and separate destruction credential presentation.
+
+### End-to-end and browser tests
+
+-   [ ] Complete sender-to-recipient journey.
+-   [ ] One-time playback and second-session rejection.
+-   [ ] Sender manual destruction.
+-   [ ] Expiry and physical file deletion.
+-   [ ] Supported MediaRecorder formats and playback behavior across
+    supported desktop browsers.
+
+### Production/load tests
+
+-   [ ] Clean-environment deployment.
+-   [ ] HTTPS and private audio delivery.
+-   [ ] Health checks and secret-safe logs.
+-   [ ] Load scenarios at example concurrency levels 10, 25, 50, and
+    100.
+-   [ ] Measurements for response time, errors, CPU, memory, database,
+    network, and disk.
+
+## 8. Product Decisions to Confirm Before Lifecycle Implementation
+
+These choices affect the lifecycle design and should be confirmed before
+Phase 2 implementation.
+
+### 8.1 Interrupted playback policy
+
+-   [ ] **Same session (recommended):** Keep the note reserved for the
+    same playback session only, with a bounded resume window.
+-   [ ] **Destroy:** Destroy immediately when playback is interrupted.
+-   [ ] **Release:** Make the note available to another recipient after
+    a timeout.
+
+A browser tab closing is not reliably detectable by the server. A
+bounded session lease is more robust than relying on a close event.
+Releasing a partially accessed note to a different recipient weakens a
+strict one-time guarantee.
+
+### 8.2 Expiry duration
+
+-   [ ] **24 hours (recommended):** Retain the current intended expiry
+    duration.
+-   [ ] **12 hours.**
+-   [ ] **Custom duration:** Define the duration before implementation.
+
+### 8.3 End-to-end encryption scope
+
+-   [ ] **Later (recommended):** Complete lifecycle and security
+    foundations first; evaluate E2EE as a later, separate design phase.
+-   [ ] **Required for launch:** Treat E2EE as a launch requirement and
+    design it before finalizing storage/streaming behavior.
+-   [ ] **Remove the claim:** Do not plan E2EE now and remove
+    unsupported E2EE/zero-knowledge claims.
+
+E2EE is distinct from HTTPS and encryption at rest. It affects audio
+upload, key sharing, preview, range streaming, and the link/session
+design. It should not be represented as implemented until the complete
+design is built and verified.
+
+## 9. Overall Completion / Release Acceptance Checklist
+
+-   [ ] Application installs, builds, and starts from documented
+    instructions.
+-   [ ] Sender can record, preview, and upload a supported audio format.
+-   [ ] Sender receives a recipient link and a separate destruction
+    credential.
+-   [ ] Recipient can claim and listen to the note.
+-   [ ] Only one independent playback session can claim a note.
+-   [ ] The same authorized session can make the Range requests needed
+    for seeking.
+-   [ ] A second independent session is rejected.
+-   [ ] Backend controls completion and destruction.
+-   [ ] Sender can manually destroy a note with the correct sender
+    capability.
+-   [ ] Invalid sender capabilities are rejected.
+-   [ ] Expiry blocks playback and deletes both the audio file and
+    database record.
+-   [ ] Failed file deletion is recoverable.
+-   [ ] Orphan-file recovery is safe.
+-   [ ] Invalid, unsupported, empty, oversized, and over-duration
+    uploads are rejected.
+-   [ ] Rate limiting works without breaking legitimate playback.
+-   [ ] Audio is not publicly exposed through a static uploads path.
+-   [ ] Production traffic uses HTTPS.
+-   [ ] Security and encryption claims match implemented behavior.
+-   [ ] Backend, lifecycle, authorization, concurrency, and end-to-end
+    tests pass.
+-   [ ] Monitoring and deployment/operations documentation are
+    available.
+-   [ ] Load-test results are documented before making capacity claims.
+
+------------------------------------------------------------------------
+
+## 10. Progress Tracker
+
+Use this section as the high-level project tracker. Check a phase only
+after its exit criteria are met.
+
+-   [ ] **Phase 0 --- Preparation and baseline**
+    -   [ ] 0.1 Verify existing application baseline
+    -   [ ] 0.2 Add backend test infrastructure
+-   [ ] **Phase 1 --- Critical backend defects**
+    -   [ ] 1.1 Fix upload/serving/cleanup directory handling
+    -   [ ] 1.2 Correct audio MIME type and extension handling
+    -   [ ] 1.3 Make database readiness a startup requirement
+    -   [ ] 1.4 Harden request, stream, and file-operation error
+        handling
+-   [ ] **Phase 2 --- Backend lifecycle**
+    -   [ ] 2.1 Define lifecycle and interruption policy
+    -   [ ] 2.2 Implement atomic playback claim
+    -   [ ] 2.3 Secure streaming for the claimed session
+    -   [ ] 2.4 Make completion/destruction backend-controlled
+    -   [ ] 2.5 Implement reliable 24-hour expiry
+    -   [ ] 2.6 Add orphan-file recovery
+-   [ ] **Phase 3 --- Anonymous security and authorization**
+    -   [ ] 3.1 Add separate recipient and sender capabilities
+    -   [ ] 3.2 Secure sender-initiated destruction
+    -   [ ] 3.3 Add rate limiting
+    -   [ ] 3.4 Strengthen upload validation and resource limits
+    -   [ ] 3.5 Secure transport and production security configuration
+-   [ ] **Phase 4 --- Frontend reliability**
+    -   [ ] 4.1 Harden recording and preview behavior
+    -   [ ] 4.2 Improve upload status and error handling
+    -   [ ] 4.3 Integrate recipient UI with playback lifecycle
+    -   [ ] 4.4 Update sender messaging and security claims
+-   [ ] **Phase 5 --- Quality assurance**
+    -   [ ] 5.1 Complete backend lifecycle and validation tests
+    -   [ ] 5.2 Add concurrency tests
+    -   [ ] 5.3 Add frontend end-to-end tests
+    -   [ ] 5.4 Complete cross-browser verification and documentation
+-   [ ] **Phase 6 --- Production readiness**
+    -   [ ] 6.1 Validate production configuration
+    -   [ ] 6.2 Configure HTTPS and private audio delivery
+    -   [ ] 6.3 Add monitoring and operational health information
+    -   [ ] 6.4 Write deployment and operations documentation
+-   [ ] **Phase 7 --- Measurement-driven scaling**
+    -   [ ] 7.1 Measure performance and capacity
+    -   [ ] 7.2 Introduce object storage only if measurements justify it
+    -   [ ] 7.3 Add multi-instance support only if needed
+
+**Implementation gate:** Do not start implementation until the roadmap
+and the product decisions in Section 8 have been approved.

@@ -224,18 +224,27 @@ works before changing code.
 `server/package.json` - `client/vite.config.js` -
 `server/.env.example` - Relevant existing frontend/backend source files.
 
-**Work:** - \[ \] Install dependencies using the project's existing
-package setup. - \[ \] Start the frontend and backend. - \[ \] Verify
-MongoDB connectivity. - \[ \] Run the existing build and lint commands,
-if configured. - \[ \] Exercise a baseline record → preview → upload →
-open link → play flow. - \[ \] Record existing errors and behavior
+**Work:** - \[x\] Install dependencies using the project's existing
+package setup. - \[x\] Start the frontend and backend. - \[x\] Verify
+MongoDB connectivity. - \[x\] Run the existing build and lint commands,
+if configured. - \[x\] Exercise a baseline record → preview → upload →
+open link → play flow. - \[x\] Record existing errors and behavior
 before fixes.
 
-**Testing/verification:** - \[ \] Frontend starts successfully. - \[ \]
-Backend starts successfully when MongoDB is available. - \[ \] Existing
+**Testing/verification:** - \[x\] Frontend starts successfully. - \[x\]
+Backend starts successfully when MongoDB is available. - \[x\] Existing
 build/lint commands complete or their current failures are recorded. -
-\[ \] A baseline voice note can be created and played, or the exact
+\[x\] A baseline voice note can be created and played, or the exact
 failure is documented.
+
+**Baseline manual verification notes:**
+- Verified end-to-end manually: record voice note → preview → upload →
+  generate sharing link → open link in Brave (separate browser on the
+  same computer) → play recorded audio successfully.
+- **Deferred UI bug (non-blocking):** Playback/pipeline animation runs
+  smoothly initially but suddenly jumps to the end during approximately
+  the final 3 seconds. Actual recording and playback are unaffected;
+  deferred until UI polishing.
 
 **Dependencies:** None. This is the starting point.
 
@@ -251,15 +260,15 @@ equivalent configuration for the selected test runner).
 **Files to modify:** - `server/package.json` - Root `package.json` (only
 if a root-level test command is useful).
 
-**Work:** - \[ \] Add the backend test runner and required test
-dependencies. - \[ \] Configure an isolated test database. - \[ \]
+**Work:** - \[x\] Add the backend test runner and required test
+dependencies. - \[x\] Configure an isolated test database. - \[x\]
 Configure temporary test storage rather than using real application
-uploads. - \[ \] Add an initial API test proving that the test
+uploads. - \[x\] Add an initial API test proving that the test
 environment can start and clean up.
 
-**Testing/verification:** - \[ \] Tests run independently of the
-development database. - \[ \] Test files and database state are cleaned
-up between tests. - \[ \] A basic route test passes.
+**Testing/verification:** - \[x\] Tests run independently of the
+development database. - \[x\] Test files and database state are cleaned
+up between tests. - \[x\] A basic route test passes.
 
 **Dependencies:** Task 0.1.
 
@@ -275,15 +284,15 @@ directory and prevent direct public access to uploaded audio.
 `server/src/controllers/noteController.js` (if needed to centralize path
 handling).
 
-**Work:** - \[ \] Define and consistently use one canonical upload
-directory. - \[ \] Correct the cleanup path so it targets the actual
-upload directory. - \[ \] Remove public static serving of uploaded
-audio. - \[ \] Keep audio access behind the API streaming endpoint.
+**Work:** - \[x\] Define and consistently use one canonical upload
+directory. - \[x\] Correct the cleanup path so it targets the actual
+upload directory. - \[x\] Remove public static serving of uploaded
+audio. - \[x\] Keep audio access behind the API streaming endpoint.
 
-**Testing/verification:** - \[ \] Upload creates a file in the canonical
-directory. - \[ \] The streaming endpoint can read that file. - \[ \]
-Destruction removes the correct file. - \[ \] Cleanup targets the
-correct directory. - \[ \] Direct static access to an uploaded audio
+**Testing/verification:** - \[x\] Upload creates a file in the canonical
+directory. - \[x\] The streaming endpoint can read that file. - \[x\]
+Destruction removes the correct file. - \[x\] Cleanup targets the
+correct directory. - \[x\] Direct static access to an uploaded audio
 file is unavailable.
 
 **Dependencies:** Tasks 0.1 and 0.2.
@@ -297,16 +306,16 @@ instead of labeling every upload as WebM.
 `server/src/middleware/upload.js` -
 `server/src/controllers/noteController.js` - `server/src/models/Note.js`
 
-**Work:** - \[ \] Send the actual MediaRecorder MIME type with the
-upload. - \[ \] Derive or validate the file extension from the accepted
-format. - \[ \] Store the audio content type in the note record. - \[ \]
-Use the stored content type when streaming. - \[ \] Explicitly define
+**Work:** - \[x\] Send the actual MediaRecorder MIME type with the
+upload. - \[x\] Derive or validate the file extension from the accepted
+format. - \[x\] Store the audio content type in the note record. - \[x\]
+Use the stored content type when streaming. - \[x\] Explicitly define
 supported audio formats and reject unsupported formats.
 
-**Testing/verification:** - \[ \] Test supported WebM uploads. - \[ \]
+**Testing/verification:** - \[x\] Test supported WebM uploads. - \[x\]
 Test other supported browser formats such as OGG or MP4 where
-applicable. - \[ \] Confirm stored extension and response content type
-match the actual format. - \[ \] Confirm unsupported formats are
+applicable. - \[x\] Confirm stored extension and response content type
+match the actual format. - \[x\] Confirm unsupported formats are
 rejected.
 
 **Dependencies:** Tasks 0.1, 0.2, and 1.1.
@@ -319,16 +328,16 @@ MongoDB is ready.
 **Files to modify:** - `server/src/server.js` -
 `server/src/config/db.js`
 
-**Work:** - \[ \] Await the database connection before starting the HTTP
-listener. - \[ \] Fail startup clearly when the database connection
-cannot be established. - \[ \] Add a readiness check that reflects
-database availability. - \[ \] Add graceful shutdown handling for the
+**Work:** - \[x\] Await the database connection before starting the HTTP
+listener. - \[x\] Fail startup clearly when the database connection
+cannot be established. - \[x\] Add a readiness check that reflects
+database availability. - \[x\] Add graceful shutdown handling for the
 server and database connection.
 
-**Testing/verification:** - \[ \] Server starts when the database is
-available. - \[ \] Server does not accept normal API traffic before
-database readiness. - \[ \] Startup fails clearly when the database is
-unavailable. - \[ \] Graceful shutdown closes server/database resources.
+**Testing/verification:** - \[x\] Server starts when the database is
+available. - \[x\] Server does not accept normal API traffic before
+database readiness. - \[x\] Startup fails clearly when the database is
+unavailable. - \[x\] Graceful shutdown closes server/database resources.
 
 **Dependencies:** Tasks 0.1 and 0.2.
 
@@ -340,25 +349,32 @@ predictable and safe.
 **Files to modify:** - `server/src/middleware/upload.js` -
 `server/src/controllers/noteController.js` - `server/src/server.js`
 
-**Work:** - \[ \] Validate malformed, negative, and invalid HTTP Range
-values. - \[ \] Handle stream errors and client disconnects safely. - \[
-\] Normalize upload errors and unexpected controller errors. - \[ \]
-Make file deletion failures visible and recoverable. - \[ \] Avoid
+**Work:** - \[x\] Validate malformed, negative, and invalid HTTP Range
+values. - \[x\] Handle stream errors and client disconnects safely. - \[x\]
+Normalize upload errors and unexpected controller errors. - \[x\]
+Make file deletion failures visible and recoverable. - \[x\] Avoid
 deleting database metadata when doing so would make a failed file
 deletion impossible to recover.
 
-**Testing/verification:** - \[ \] Test valid, invalid, malformed, and
-unsatisfiable Range requests. - \[ \] Test missing files and stream
-failures. - \[ \] Test upload-size and upload-filter errors. - \[ \]
+**Testing/verification:** - \[x\] Test valid, invalid, malformed, and
+unsatisfiable Range requests. - \[x\] Test missing files and stream
+failures. - \[x\] Test upload-size and upload-filter errors. - \[x\]
 Simulate file deletion failure and verify metadata/recovery behavior. -
-\[ \] Verify API error responses are consistent.
+\[x\] Verify API error responses are consistent.
 
 **Dependencies:** Tasks 0.2, 1.1, 1.2, and 1.3.
 
-**Phase 1 exit criteria:** - \[ \] Upload, streaming, destruction, and
-cleanup use consistent file paths. - \[ \] Audio content types are
-accurate. - \[ \] The server starts only after database readiness. - \[
-\] Critical file and request error paths are tested.
+**Phase 1 exit criteria:** - \[x\] Upload, streaming, destruction, and
+cleanup use consistent file paths. - \[x\] Audio content types are
+accurate. - \[x\] The server starts only after database readiness. - \[x\]
+Critical file and request error paths are tested.
+
+**Phase 1 verification notes:**
+- Completed Tasks `1.1`–`1.4` on branch `project-completion`.
+- `npm test`: `2 passed (2)` test files, `48 passed (48)` tests against
+  isolated `vapormic_test` DB and OS temp uploads directory.
+- `npm run lint --prefix client`: exited `0` (`0` errors, `8` existing warnings).
+- `npm run client:build`: exited `0` (`1948` modules built in `350ms`).
 
 ### Phase 2 --- Enforce the note lifecycle on the backend
 
@@ -1130,14 +1146,14 @@ design is built and verified.
 Use this section as the high-level project tracker. Check a phase only
 after its exit criteria are met.
 
--   [ ] **Phase 0 --- Preparation and baseline**
-    -   [ ] 0.1 Verify existing application baseline
-    -   [ ] 0.2 Add backend test infrastructure
--   [ ] **Phase 1 --- Critical backend defects**
-    -   [ ] 1.1 Fix upload/serving/cleanup directory handling
-    -   [ ] 1.2 Correct audio MIME type and extension handling
-    -   [ ] 1.3 Make database readiness a startup requirement
-    -   [ ] 1.4 Harden request, stream, and file-operation error
+-   [x] **Phase 0 --- Preparation and baseline**
+    -   [x] 0.1 Verify existing application baseline
+    -   [x] 0.2 Add backend test infrastructure
+-   [x] **Phase 1 --- Critical backend defects**
+    -   [x] 1.1 Fix upload/serving/cleanup directory handling
+    -   [x] 1.2 Correct audio MIME type and extension handling
+    -   [x] 1.3 Make database readiness a startup requirement
+    -   [x] 1.4 Harden request, stream, and file-operation error
         handling
 -   [ ] **Phase 2 --- Backend lifecycle**
     -   [ ] 2.1 Define lifecycle and interruption policy

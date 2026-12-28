@@ -1,4 +1,5 @@
 import mongoose from 'mongoose';
+import { SUPPORTED_CONTENT_TYPES } from '../config/audioFormats.js';
 
 const noteSchema = new mongoose.Schema({
   customId: {
@@ -11,6 +12,11 @@ const noteSchema = new mongoose.Schema({
   filePath: {
     type: String,
     required: true
+  },
+  contentType: {
+    type: String,
+    required: true,
+    enum: SUPPORTED_CONTENT_TYPES
   },
   duration: {
     type: Number,

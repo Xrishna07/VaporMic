@@ -19,6 +19,23 @@ import {
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL || '';
 
+const RECORDING_MIME_CANDIDATES = [
+  'audio/webm;codecs=opus',
+  'audio/webm',
+  'audio/ogg;codecs=opus',
+  'audio/ogg',
+  'audio/mp4'
+];
+
+const AUDIO_FORMAT_EXTENSIONS = {
+  'audio/webm': '.webm',
+  'audio/ogg': '.ogg',
+  'audio/mp4': '.mp4'
+};
+
+const normalizeMimeType = (mimeType) =>
+  typeof mimeType === 'string' ? mimeType.split(';')[0].trim().toLowerCase() : '';
+
 export default function Home() {
   // State: 'idle' | 'recording' | 'preview' | 'uploading' | 'created'
   const [status, setStatus] = useState('idle');
@@ -86,17 +103,27 @@ export default function Home() {
       });
       streamRef.current = stream;
 
-      // Determine supported MIME type
-      let mimeType = 'audio/webm';
-      if (MediaRecorder.isTypeSupported('audio/webm;codecs=opus')) {
-        mimeType = 'audio/webm;codecs=opus';
-      } else if (MediaRecorder.isTypeSupported('audio/ogg;codecs=opus')) {
-        mimeType = 'audio/ogg;codecs=opus';
-      } else if (MediaRecorder.isTypeSupported('audio/mp4')) {
-        mimeType = 'audio/mp4';
+      if (typeof MediaRecorder === 'undefined') {
+        stream.getTracks().forEach((track) => track.stop());
+        streamRef.current = null;
+        throw new Error('Audio recording is not supported in this browser.');
       }
 
-      const mediaRecorder = new MediaRecorder(stream, { mimeType });
+      // Select a supported recording MIME type without blindly falling back to audio/webm
+      const selectedMimeType =
+        typeof MediaRecorder.isTypeSupported === 'function'
+          ? RECORDING_MIME_CANDIDATES.find((type) => MediaRecorder.isTypeSupported(type))
+          : null;
+
+      if (!selectedMimeType) {
+        stream.getTracks().forEach((track) => track.stop());
+        streamRef.current = null;
+        throw new Error(
+          'Your browser does not support recording in a compatible audio format (WebM, OGG, or MP4).'
+        );
+      }
+
+      const mediaRecorder = new MediaRecorder(stream, { mimeType: selectedMimeType });
       mediaRecorderRef.current = mediaRecorder;
       audioChunksRef.current = [];
 
@@ -107,16 +134,33 @@ export default function Home() {
       };
 
       mediaRecorder.onstop = () => {
-        const finalBlob = new Blob(audioChunksRef.current, { type: mimeType });
-        setAudioBlob(finalBlob);
-        const url = URL.createObjectURL(finalBlob);
-        setAudioUrl(url);
-
         // Stop all mic tracks
         if (streamRef.current) {
           streamRef.current.getTracks().forEach((track) => track.stop());
           streamRef.current = null;
         }
+
+        // Use MediaRecorder's actual mimeType as the source of truth
+        const actualMimeType =
+          mediaRecorder.mimeType ||
+          (audioChunksRef.current[0] && audioChunksRef.current[0].type) ||
+          selectedMimeType;
+        const baseMimeType = normalizeMimeType(actualMimeType);
+
+        if (!Object.hasOwn(AUDIO_FORMAT_EXTENSIONS, baseMimeType)) {
+          setAudioBlob(null);
+          setAudioUrl(null);
+          setErrorMsg(
+            'Recorded audio format is not supported. Allowed formats: WebM, OGG, MP4.'
+          );
+          setStatus('idle');
+          return;
+        }
+
+        const finalBlob = new Blob(audioChunksRef.current, { type: actualMimeType });
+        setAudioBlob(finalBlob);
+        const url = URL.createObjectURL(finalBlob);
+        setAudioUrl(url);
       };
 
       // Realtime Audio Waveform Visualizer
@@ -254,8 +298,21 @@ export default function Home() {
     setErrorMsg('');
 
     try {
+      const baseMimeType = normalizeMimeType(audioBlob.type);
+      const extension = Object.hasOwn(AUDIO_FORMAT_EXTENSIONS, baseMimeType)
+        ? AUDIO_FORMAT_EXTENSIONS[baseMimeType]
+        : null;
+
+      if (!extension) {
+        setErrorMsg(
+          'Recorded audio format is not supported. Allowed formats: WebM, OGG, MP4.'
+        );
+        setStatus('preview');
+        return;
+      }
+
       const formData = new FormData();
-      formData.append('audio', audioBlob, 'voicenote.webm');
+      formData.append('audio', audioBlob, `voicenote${extension}`);
       formData.append('duration', duration || recordingTime);
 
       const response = await fetch(`${API_BASE}/api/notes`, {

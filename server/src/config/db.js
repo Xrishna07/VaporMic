@@ -1,12 +1,34 @@
 import mongoose from 'mongoose';
 
-export const connectDB = async () => {
+const READY_STATE_LABELS = Object.freeze({
+  0: 'disconnected',
+  1: 'connected',
+  2: 'connecting',
+  3: 'disconnecting'
+});
+
+export const getDatabaseStatus = () =>
+  READY_STATE_LABELS[mongoose.connection.readyState] || 'unknown';
+
+export const isDatabaseReady = () => mongoose.connection.readyState === 1;
+
+export const connectDB = async (
+  uri = process.env.MONGODB_URI || 'mongodb://localhost:27017/vapormic'
+) => {
   try {
-    const conn = await mongoose.connect(process.env.MONGODB_URI || 'mongodb://localhost:27017/vapormic');
+    const conn = await mongoose.connect(uri, {
+      serverSelectionTimeoutMS: 5000
+    });
     console.log(`[MongoDB] Connected successfully: ${conn.connection.host}`);
+    return conn;
   } catch (error) {
     console.error(`[MongoDB] Connection error: ${error.message}`);
-    process.exit(1);
+    throw error;
   }
 };
 
+export const disconnectDB = async () => {
+  if (mongoose.connection.readyState !== 0) {
+    await mongoose.disconnect();
+  }
+};

@@ -1,9 +1,16 @@
 import express from 'express';
 import cors from 'cors';
 import dotenv from 'dotenv';
+import multer from 'multer';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { connectDB } from './config/db.js';
+import {
+  connectDB,
+  disconnectDB,
+  getDatabaseStatus,
+  isDatabaseReady
+} from './config/db.js';
+import { getUploadsDir, resolveUploadFilePath } from './config/paths.js';
 import noteRoutes from './routes/noteRoutes.js';
 import fs from 'fs/promises';
 
@@ -17,8 +24,17 @@ const app = express();
 const PORT = process.env.PORT || 5000;
 const CLIENT_URL = process.env.CLIENT_URL || 'http://localhost:5173';
 
-// Connect to MongoDB
-connectDB();
+const isMainModule = (() => {
+  if (!process.argv[1]) return false;
+  const entry = path.resolve(process.argv[1]);
+  return process.platform === 'win32'
+    ? entry.toLowerCase() === __filename.toLowerCase()
+    : entry === __filename;
+})();
+
+let activeServer = null;
+let activeCleanupTimer = null;
+let shutdownPromise = null;
 
 // CORS configuration
 const allowedOrigins = [
@@ -35,7 +51,9 @@ app.use(
       if (!origin || allowedOrigins.includes(origin)) {
         callback(null, true);
       } else {
-        callback(new Error('Blocked by CORS policy'));
+        const corsError = new Error('Blocked by CORS policy');
+        corsError.status = 403;
+        callback(corsError);
       }
     },
     credentials: true,
@@ -47,17 +65,28 @@ app.use(
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
-// Serve uploads statically only if ever needed for debugging (optional, streaming endpoint is primary)
-app.use('/uploads', express.static(path.resolve(__dirname, 'uploads')));
+const requireDatabaseReady = (req, res, next) => {
+  if (!isDatabaseReady()) {
+    return res.status(503).json({
+      error: 'Database is currently unavailable. Please try again shortly.'
+    });
+  }
+  return next();
+};
 
-// API Routes
+// API Routes (protect /api/notes routes when MongoDB is unavailable)
+app.use('/api/notes', requireDatabaseReady);
 app.use('/api', noteRoutes);
 
-// Health check endpoint
+// Health / readiness check endpoint (accessible even when MongoDB is unavailable)
 app.get('/api/health', (req, res) => {
-  res.json({
-    status: 'ok',
+  const ready = isDatabaseReady();
+  const statusCode = ready ? 200 : 503;
+
+  res.status(statusCode).json({
+    status: ready ? 'ok' : 'unavailable',
     app: 'VaporMic API',
+    database: getDatabaseStatus(),
     uptime: process.uptime(),
     timestamp: new Date().toISOString()
   });
@@ -70,16 +99,42 @@ app.use((req, res) => {
 
 // Global error handler
 app.use((err, req, res, next) => {
+  if (res.headersSent) {
+    return next(err);
+  }
+
+  if (err instanceof multer.MulterError) {
+    const status = err.code === 'LIMIT_FILE_SIZE' ? 413 : 400;
+    const message =
+      err.code === 'LIMIT_FILE_SIZE'
+        ? 'File too large. Maximum allowed size is 25 MB.'
+        : err.message || 'Invalid file upload request';
+    console.warn(`[Upload Error] ${status}: ${message}`);
+    return res.status(status).json({ error: message });
+  }
+
+  if (err instanceof SyntaxError && err.status === 400 && 'body' in err) {
+    console.warn('[Request Error] 400: Invalid JSON payload');
+    return res.status(400).json({ error: 'Invalid JSON payload' });
+  }
+
+  const status = Number.isInteger(err.status) ? err.status : 500;
+  if (status >= 400 && status < 500) {
+    console.warn(`[Client Error] ${status}: ${err.message || 'Request rejected'}`);
+    return res.status(status).json({
+      error: err.message || 'Bad Request'
+    });
+  }
+
   console.error('[Unhandled Error]', err);
-  const status = err.status || 500;
-  res.status(status).json({
-    error: err.message || 'Internal Server Error'
+  return res.status(500).json({
+    error: 'Internal Server Error'
   });
 });
 
 // Background cleanup for expired audio files
-const cleanupOrphanFiles = async () => {
-  const uploadsDir = path.resolve(__dirname, 'uploads');
+export const cleanupOrphanFiles = async () => {
+  const uploadsDir = getUploadsDir();
   const maxAge = 24 * 60 * 60 * 1000; // 24 hours
   const now = Date.now();
 
@@ -87,10 +142,11 @@ const cleanupOrphanFiles = async () => {
     const files = await fs.readdir(uploadsDir, { withFileTypes: true });
 
     for (const file of files) {
-      if (file.name === '.gitkeep' || !file.isFile()) continue;
+      if (file.name === '.gitkeep' || !file.isFile() || file.isSymbolicLink()) continue;
 
-      const filePath = path.join(uploadsDir, file.name);
-      const stats = await fs.stat(filePath);
+      const filePath = resolveUploadFilePath(file.name);
+      const stats = await fs.lstat(filePath);
+      if (!stats.isFile() || stats.isSymbolicLink()) continue;
 
       if (now - stats.mtimeMs > maxAge) {
         await fs.unlink(filePath);
@@ -102,12 +158,136 @@ const cleanupOrphanFiles = async () => {
   }
 };
 
-// Run on startup and every hour
-cleanupOrphanFiles();
-setInterval(cleanupOrphanFiles, 60 * 60 * 1000);
+export const startServer = async ({
+  port = PORT,
+  uri,
+  cleanupIntervalMs = 60 * 60 * 1000
+} = {}) => {
+  // Ensure MongoDB is connected before opening the HTTP listener or starting background jobs
+  await connectDB(uri);
 
-app.listen(PORT, () => {
-  console.log(`[VaporMic Server] Running on http://localhost:${PORT}`);
+  let server;
+  try {
+    server = await new Promise((resolve, reject) => {
+      const httpServer = app.listen(port);
+      const onListening = () => {
+        httpServer.off('error', onError);
+        resolve(httpServer);
+      };
+      const onError = (err) => {
+        httpServer.off('listening', onListening);
+        reject(err);
+      };
+      httpServer.once('listening', onListening);
+      httpServer.once('error', onError);
+    });
+  } catch (error) {
+    await disconnectDB().catch(() => {});
+    throw error;
+  }
+
+  // Run cleanup on startup and schedule hourly runs only after startup succeeds
+  cleanupOrphanFiles();
+  const cleanupTimer = setInterval(cleanupOrphanFiles, cleanupIntervalMs);
+  if (typeof cleanupTimer.unref === 'function') {
+    cleanupTimer.unref();
+  }
+
+  activeServer = server;
+  activeCleanupTimer = cleanupTimer;
+  shutdownPromise = null;
+
+  const address = server.address();
+  const boundPort = typeof address === 'object' && address ? address.port : port;
+  console.log(`[VaporMic Server] Running on http://localhost:${boundPort}`);
   console.log(`[VaporMic Server] Allowed Client URL: ${CLIENT_URL}`);
-});
+
+  return { server, cleanupTimer };
+};
+
+export const shutdown = ({
+  signal = 'shutdown',
+  server = activeServer,
+  cleanupTimer = activeCleanupTimer,
+  timeoutMs = 10000
+} = {}) => {
+  if (shutdownPromise) {
+    return shutdownPromise;
+  }
+
+  shutdownPromise = (async () => {
+    console.log(`[VaporMic Server] Received ${signal}. Shutting down gracefully...`);
+
+    if (cleanupTimer) {
+      clearInterval(cleanupTimer);
+      if (cleanupTimer === activeCleanupTimer) {
+        activeCleanupTimer = null;
+      }
+    }
+
+    let safetyTimer = null;
+    let closeError = null;
+
+    if (server && server.listening) {
+      safetyTimer = setTimeout(() => {
+        console.warn('[VaporMic Server] Forcing close of lingering HTTP connections.');
+        if (typeof server.closeAllConnections === 'function') {
+          server.closeAllConnections();
+        }
+      }, timeoutMs);
+      if (typeof safetyTimer.unref === 'function') {
+        safetyTimer.unref();
+      }
+
+      try {
+        await new Promise((resolve, reject) => {
+          server.close((err) => (err ? reject(err) : resolve()));
+          if (typeof server.closeIdleConnections === 'function') {
+            server.closeIdleConnections();
+          }
+        });
+      } catch (err) {
+        closeError = err;
+      }
+    }
+
+    try {
+      await disconnectDB();
+    } finally {
+      if (safetyTimer) {
+        clearTimeout(safetyTimer);
+      }
+      if (server === activeServer) {
+        activeServer = null;
+      }
+    }
+
+    if (closeError) {
+      throw closeError;
+    }
+  })();
+
+  return shutdownPromise;
+};
+
+if (isMainModule) {
+  const handleSignal = (signal) => {
+    shutdown({ signal })
+      .then(() => process.exit(0))
+      .catch((error) => {
+        console.error('[VaporMic Server] Error during shutdown:', error.message);
+        process.exit(1);
+      });
+  };
+
+  process.on('SIGINT', () => handleSignal('SIGINT'));
+  process.on('SIGTERM', () => handleSignal('SIGTERM'));
+
+  startServer().catch((error) => {
+    console.error('[VaporMic Server] Startup failed:', error.message);
+    process.exit(1);
+  });
+}
+
+export default app;
 

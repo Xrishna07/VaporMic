@@ -17,7 +17,24 @@ import {
 } from '../src/config/audioFormats.js';
 import { NOTE_STATUS, PLAYBACK_LEASE_MS } from '../src/config/noteLifecycle.js';
 import { PLAYBACK_COOKIE_NAME, hashPlaybackToken } from '../src/services/playbackService.js';
+import { SENDER_COOKIE_NAME, hashCapabilityToken } from '../src/services/tokenService.js';
+import {
+  makeSyntheticWebmBuffer,
+  makeSyntheticBufferForMime
+} from './helpers/audioFixtures.js';
 import Note from '../src/models/Note.js';
+
+const extractSetCookiePair = (headers, cookieName) => {
+  const raw = headers['set-cookie'];
+  const list = Array.isArray(raw) ? raw : raw ? [raw] : [];
+  const match = list.find((entry) => entry.startsWith(`${cookieName}=`));
+  return match ? match.split(';')[0] : null;
+};
+
+const makeDirectSenderSession = (rawToken = 'test-sender-session-token') => ({
+  senderTokenHash: hashCapabilityToken(rawToken),
+  senderCookiePair: `${SENDER_COOKIE_NAME}=${rawToken}`
+});
 
 const claimStreamCookie = async (noteId) => {
   const res = await request(app).post(`/api/notes/${noteId}/claim`);
@@ -97,7 +114,7 @@ describe('Backend test infrastructure smoke tests', () => {
   });
 
   it('uploads, streams, retrieves, and destroys a note using isolated canonical storage', async () => {
-    const dummyAudio = Buffer.from('dummy-vapormic-test-audio-bytes');
+    const dummyAudio = makeSyntheticWebmBuffer('dummy-vapormic-test-audio-bytes');
 
     const createRes = await request(app)
       .post('/api/notes')
@@ -113,6 +130,8 @@ describe('Backend test infrastructure smoke tests', () => {
     expect(createRes.body.url).toBe(`/listen/${createRes.body.id}`);
 
     const noteId = createRes.body.id;
+    const senderCookie = extractSetCookiePair(createRes.headers, SENDER_COOKIE_NAME);
+    expect(senderCookie).toBeTruthy();
 
     // Verify file landed in the temporary canonical directory, not server/uploads
     const tempFiles = listTempUploads();
@@ -148,7 +167,9 @@ describe('Backend test infrastructure smoke tests', () => {
     expect(staticRes.status).toBe(404);
     expect(staticRes.body).toEqual({ error: 'Endpoint not found' });
 
-    const destroyRes = await request(app).post(`/api/notes/${noteId}/destroy`);
+    const destroyRes = await request(app)
+      .post(`/api/notes/${noteId}/destroy`)
+      .set('Cookie', senderCookie);
     expect(destroyRes.status).toBe(200);
     expect(destroyRes.body).toEqual({ success: true });
 
@@ -160,7 +181,7 @@ describe('Backend test infrastructure smoke tests', () => {
   });
 
   it('leaves state behind in one test for afterEach cleanup verification (create)', async () => {
-    const dummyAudio = Buffer.from('cleanup-verification-audio');
+    const dummyAudio = makeSyntheticWebmBuffer('cleanup-verification-audio');
 
     const res = await request(app)
       .post('/api/notes')
@@ -227,6 +248,7 @@ describe('Canonical upload path handling and security (Task 1.1)', () => {
 
   it('prevents API routes from accessing files referenced by tampered DB paths', async () => {
     const session = makeDirectReservedSession('tampered-session-token');
+    const sender = makeDirectSenderSession('tampered-sender-token');
     await Note.create({
       customId: 'tampered01',
       filePath: '../outside.webm',
@@ -235,7 +257,8 @@ describe('Canonical upload path handling and security (Task 1.1)', () => {
       status: session.status,
       reservedAt: session.reservedAt,
       playbackLeaseExpiresAt: session.playbackLeaseExpiresAt,
-      playbackSessionHash: session.playbackSessionHash
+      playbackSessionHash: session.playbackSessionHash,
+      senderTokenHash: sender.senderTokenHash
     });
 
     const getRes = await request(app).get('/api/notes/tampered01');
@@ -246,7 +269,14 @@ describe('Canonical upload path handling and security (Task 1.1)', () => {
       .set('Cookie', session.cookiePair);
     expect(streamRes.status).toBe(500);
 
-    const destroyRes = await request(app).post('/api/notes/tampered01/destroy');
+    // Unauthorized caller never reaches path resolution
+    const unauthDestroyRes = await request(app).post('/api/notes/tampered01/destroy');
+    expect(unauthDestroyRes.status).toBe(404);
+
+    // Authorized sender still hits safe path rejection without deleting the DB record
+    const destroyRes = await request(app)
+      .post('/api/notes/tampered01/destroy')
+      .set('Cookie', sender.senderCookiePair);
     expect(destroyRes.status).toBe(500);
 
     // Record must remain untouched because invalid path threw before deletion
@@ -357,7 +387,7 @@ describe('Audio MIME type and extension handling (Task 1.2)', () => {
   ])(
     'stores canonical extension/contentType and streams full & Range responses for $label',
     async ({ uploadedMime, uploadedName, expectedMime, expectedExt }) => {
-      const dummyAudio = Buffer.from('0123456789-sample-audio-bytes');
+      const dummyAudio = makeSyntheticBufferForMime(expectedMime, '0123456789-sample-audio-bytes');
 
       const createRes = await request(app)
         .post('/api/notes')
@@ -404,7 +434,7 @@ describe('Audio MIME type and extension handling (Task 1.2)', () => {
         .parse(binaryParser);
       expect(rangeRes.status).toBe(206);
       expect(rangeRes.headers['content-type']).toBe(expectedMime);
-      expect(rangeRes.body.toString()).toBe('01234');
+      expect(Buffer.compare(rangeRes.body, dummyAudio.subarray(0, 5))).toBe(0);
     }
   );
 
@@ -525,13 +555,20 @@ describe('Request, stream, and file-operation error handling (Task 1.4)', () => 
     const filename = `note-${customId}${ext}`;
     const absPath = path.join(getUploadsDir(), filename);
     fs.writeFileSync(absPath, content);
+    const sender = makeDirectSenderSession(`sender-${customId}`);
     await Note.create({
       customId,
       filePath: path.join('uploads', filename),
       contentType,
-      duration: 3
+      duration: 3,
+      senderTokenHash: sender.senderTokenHash
     });
-    return { absPath, filename, buffer: Buffer.from(content) };
+    return {
+      absPath,
+      filename,
+      buffer: Buffer.from(content),
+      senderCookiePair: sender.senderCookiePair
+    };
   };
 
   it('parses valid closed, open-ended, suffix, and clamped byte ranges', () => {
@@ -887,7 +924,7 @@ describe('Request, stream, and file-operation error handling (Task 1.4)', () => 
     for (const badDuration of ['-5', 'Infinity', 'not-a-number']) {
       const res = await request(app)
         .post('/api/notes')
-        .attach('audio', Buffer.from('valid-bytes'), {
+        .attach('audio', makeSyntheticWebmBuffer('valid-bytes'), {
           filename: 'note.webm',
           contentType: 'audio/webm'
         })
@@ -900,7 +937,7 @@ describe('Request, stream, and file-operation error handling (Task 1.4)', () => 
   });
 
   it('retains DB metadata on EACCES deletion failure and succeeds on retry', async () => {
-    const { absPath } = await seedNote('delerr0001', 'keep-me-until-deleted');
+    const { absPath, senderCookiePair } = await seedNote('delerr0001', 'keep-me-until-deleted');
 
     const unlinkSpy = vi.spyOn(fs.promises, 'unlink').mockImplementationOnce(async () => {
       const err = new Error('Permission denied');
@@ -908,7 +945,9 @@ describe('Request, stream, and file-operation error handling (Task 1.4)', () => 
       throw err;
     });
 
-    const failRes = await request(app).post('/api/notes/delerr0001/destroy');
+    const failRes = await request(app)
+      .post('/api/notes/delerr0001/destroy')
+      .set('Cookie', senderCookiePair);
     expect(failRes.status).toBe(500);
     expect(failRes.body.error).toBe('Failed to delete audio file; note retained for retry');
     expect(failRes.body.error).not.toContain(absPath);
@@ -917,7 +956,9 @@ describe('Request, stream, and file-operation error handling (Task 1.4)', () => 
 
     // Retry succeeds once filesystem error clears
     unlinkSpy.mockRestore();
-    const retryRes = await request(app).post('/api/notes/delerr0001/destroy');
+    const retryRes = await request(app)
+      .post('/api/notes/delerr0001/destroy')
+      .set('Cookie', senderCookiePair);
     expect(retryRes.status).toBe(200);
     expect(retryRes.body).toEqual({ success: true });
     expect(await Note.countDocuments({ customId: 'delerr0001' })).toBe(0);
@@ -925,7 +966,7 @@ describe('Request, stream, and file-operation error handling (Task 1.4)', () => 
   });
 
   it('treats ENOENT during destroyNote unlink as already deleted', async () => {
-    await seedNote('delenoent1', 'vanishing-file');
+    const { senderCookiePair } = await seedNote('delenoent1', 'vanishing-file');
 
     vi.spyOn(fs.promises, 'unlink').mockImplementationOnce(async () => {
       const err = new Error('File already gone');
@@ -933,7 +974,9 @@ describe('Request, stream, and file-operation error handling (Task 1.4)', () => 
       throw err;
     });
 
-    const res = await request(app).post('/api/notes/delenoent1/destroy');
+    const res = await request(app)
+      .post('/api/notes/delenoent1/destroy')
+      .set('Cookie', senderCookiePair);
     expect(res.status).toBe(200);
     expect(res.body).toEqual({ success: true });
     expect(await Note.countDocuments({ customId: 'delenoent1' })).toBe(0);

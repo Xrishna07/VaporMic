@@ -1,4 +1,3 @@
-import crypto from 'crypto';
 import Note from '../models/Note.js';
 import {
   NOTE_STATUS,
@@ -7,101 +6,46 @@ import {
   canSessionAccessReservedNote,
   isNoteUnavailable
 } from '../config/noteLifecycle.js';
+import {
+  NOTE_ID_PATTERN,
+  isValidNoteId,
+  generateCapabilityToken,
+  hashCapabilityToken,
+  verifyCapabilityHash,
+  parseCookies,
+  extractCookieToken,
+  getNoteCookiePath,
+  buildScopedCookie,
+  buildClearScopedCookie
+} from './tokenService.js';
 
 export const PLAYBACK_COOKIE_NAME = 'vapormic_playback';
-export const NOTE_ID_PATTERN = /^[A-Za-z0-9_-]{4,64}$/;
-
-/**
- * Validate a note ID against the allowed safe character and length rules.
- */
-export const isValidNoteId = (noteId) =>
-  typeof noteId === 'string' && NOTE_ID_PATTERN.test(noteId);
+export { NOTE_ID_PATTERN, isValidNoteId, parseCookies };
 
 /**
  * Generate a cryptographically secure 32-byte playback session token
  * encoded as URL-safe base64url.
  */
-export const generatePlaybackToken = () =>
-  crypto.randomBytes(32).toString('base64url');
+export const generatePlaybackToken = generateCapabilityToken;
 
 /**
  * Compute the SHA-256 hex digest of a raw playback session token.
  * Suitable for high-entropy CSPRNG tokens (never store raw tokens in MongoDB).
  */
-export const hashPlaybackToken = (rawToken) => {
-  if (typeof rawToken !== 'string' || rawToken.length === 0) {
-    return null;
-  }
-  return crypto.createHash('sha256').update(rawToken).digest('hex');
-};
+export const hashPlaybackToken = hashCapabilityToken;
 
 /**
  * Compare two hex-encoded SHA-256 digests using constant-time comparison.
  */
-export const verifySessionHash = (storedHash, candidateHash) => {
-  if (
-    typeof storedHash !== 'string' ||
-    typeof candidateHash !== 'string' ||
-    storedHash.length === 0 ||
-    storedHash.length !== candidateHash.length
-  ) {
-    return false;
-  }
-
-  try {
-    const storedBuf = Buffer.from(storedHash, 'hex');
-    const candidateBuf = Buffer.from(candidateHash, 'hex');
-    if (storedBuf.length === 0 || storedBuf.length !== candidateBuf.length) {
-      return false;
-    }
-    return crypto.timingSafeEqual(storedBuf, candidateBuf);
-  } catch {
-    return false;
-  }
-};
-
-/**
- * Parse a Cookie header string into a key-value map without extra dependencies.
- */
-export const parseCookies = (cookieHeader) => {
-  const cookies = Object.create(null);
-  if (typeof cookieHeader !== 'string' || cookieHeader.length === 0) {
-    return cookies;
-  }
-
-  for (const pair of cookieHeader.split(';')) {
-    const separatorIndex = pair.indexOf('=');
-    if (separatorIndex === -1) continue;
-
-    const name = pair.slice(0, separatorIndex).trim();
-    const rawValue = pair.slice(separatorIndex + 1).trim();
-    if (!name) continue;
-
-    try {
-      cookies[name] = decodeURIComponent(rawValue);
-    } catch {
-      cookies[name] = rawValue;
-    }
-  }
-
-  return cookies;
-};
+export const verifySessionHash = verifyCapabilityHash;
 
 /**
  * Extract the raw playback session token from an Express request's Cookie header.
  */
-export const extractPlaybackToken = (req) => {
-  const cookies = parseCookies(req?.headers?.cookie);
-  const token = cookies[PLAYBACK_COOKIE_NAME];
-  return typeof token === 'string' && token.length > 0 ? token : null;
-};
+export const extractPlaybackToken = (req) =>
+  extractCookieToken(req, PLAYBACK_COOKIE_NAME);
 
-export const getPlaybackCookiePath = (noteId) => {
-  if (!isValidNoteId(noteId)) {
-    throw new Error('Invalid note ID for cookie scope');
-  }
-  return `/api/notes/${noteId}/`;
-};
+export const getPlaybackCookiePath = getNoteCookiePath;
 
 /**
  * Build an HttpOnly Set-Cookie header scoped to the specific note path,
@@ -113,48 +57,24 @@ export const buildPlaybackCookie = ({
   token,
   leaseExpiresAt,
   now = new Date()
-}) => {
-  const cookiePath = getPlaybackCookiePath(noteId);
-
-  const remainingMs = Math.max(0, new Date(leaseExpiresAt).getTime() - now.getTime());
-  const maxAgeSeconds = Math.floor(remainingMs / 1000);
-
-  const directives = [
-    `${PLAYBACK_COOKIE_NAME}=${encodeURIComponent(token)}`,
-    'HttpOnly',
-    'SameSite=Lax',
-    `Path=${cookiePath}`,
-    `Max-Age=${maxAgeSeconds}`
-  ];
-
-  if (process.env.NODE_ENV === 'production') {
-    directives.push('Secure');
-  }
-
-  return directives.join('; ');
-};
+}) =>
+  buildScopedCookie({
+    cookieName: PLAYBACK_COOKIE_NAME,
+    noteId,
+    token,
+    expiresAt: leaseExpiresAt,
+    now
+  });
 
 /**
  * Build a Set-Cookie header that clears the playback session cookie using the
  * exact same trailing-slash path and security attributes.
  */
-export const buildClearPlaybackCookie = (noteId) => {
-  const cookiePath = getPlaybackCookiePath(noteId);
-
-  const directives = [
-    `${PLAYBACK_COOKIE_NAME}=`,
-    'HttpOnly',
-    'SameSite=Lax',
-    `Path=${cookiePath}`,
-    'Max-Age=0'
-  ];
-
-  if (process.env.NODE_ENV === 'production') {
-    directives.push('Secure');
-  }
-
-  return directives.join('; ');
-};
+export const buildClearPlaybackCookie = (noteId) =>
+  buildClearScopedCookie({
+    cookieName: PLAYBACK_COOKIE_NAME,
+    noteId
+  });
 
 /**
  * Verify whether a raw token matches the owning session of a RESERVED note

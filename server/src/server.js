@@ -30,7 +30,138 @@ dotenv.config();
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+/**
+ * Parse and strictly validate TRUST_PROXY configuration.
+ * Accepts only `false` (default) or a non-negative integer hop count.
+ * Actual trusted proxy hop count must be verified against the deployment
+ * provider and network topology in Phase 6 — never blindly enable trust proxy.
+ */
+export const parseTrustProxySetting = (rawValue = process.env.TRUST_PROXY) => {
+  if (rawValue === undefined || rawValue === null || rawValue === '') {
+    return false;
+  }
+  if (rawValue === false) {
+    return false;
+  }
+  if (typeof rawValue === 'number') {
+    if (Number.isInteger(rawValue) && rawValue >= 0) {
+      return rawValue;
+    }
+    throw new Error(
+      `Invalid TRUST_PROXY value "${rawValue}". Expected "false" or a non-negative integer hop count.`
+    );
+  }
+  if (typeof rawValue === 'string') {
+    const trimmed = rawValue.trim().toLowerCase();
+    if (trimmed === '' || trimmed === 'false') {
+      return false;
+    }
+    if (/^\d+$/.test(trimmed)) {
+      const hops = Number(trimmed);
+      if (Number.isSafeInteger(hops) && hops >= 0) {
+        return hops;
+      }
+    }
+  }
+  throw new Error(
+    `Invalid TRUST_PROXY value "${rawValue}". Expected "false" or a non-negative integer hop count.`
+  );
+};
+
+/**
+ * Strictly parse and validate CORS allowed origins from CLIENT_URL.
+ * - Accepts a single origin or comma-separated list of exact origins.
+ * - Rejects wildcards (*), malformed URLs, embedded credentials, paths, queries,
+ *   and fragments without leaking raw secret-bearing values.
+ * - In production, requires at least one valid HTTPS origin and omits localhost
+ *   development fallbacks.
+ */
+export const parseAllowedOrigins = ({
+  clientUrl = process.env.CLIENT_URL,
+  nodeEnv = process.env.NODE_ENV
+} = {}) => {
+  const isProduction = nodeEnv === 'production';
+  const rawEntries =
+    typeof clientUrl === 'string'
+      ? clientUrl
+          .split(',')
+          .map((item) => item.trim())
+          .filter(Boolean)
+      : [];
+
+  const parsedOrigins = [];
+  for (const entry of rawEntries) {
+    if (entry === '*') {
+      throw new Error('Invalid CLIENT_URL: wildcard origins are not allowed.');
+    }
+
+    let parsed;
+    try {
+      parsed = new URL(entry);
+    } catch {
+      throw new Error('Invalid CLIENT_URL: must contain valid origin URL(s).');
+    }
+
+    if (parsed.username || parsed.password) {
+      throw new Error('Invalid CLIENT_URL: embedded credentials are not allowed.');
+    }
+    if (parsed.pathname !== '/' || parsed.search !== '' || parsed.hash !== '') {
+      throw new Error(
+        'Invalid CLIENT_URL: origins must not include paths, query strings, or fragments.'
+      );
+    }
+    if (isProduction) {
+      if (parsed.protocol !== 'https:') {
+        throw new Error('Invalid CLIENT_URL: production origins must use HTTPS.');
+      }
+    } else if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      throw new Error('Invalid CLIENT_URL: origins must use http or https.');
+    }
+
+    parsedOrigins.push(parsed.origin);
+  }
+
+  if (isProduction && parsedOrigins.length === 0) {
+    throw new Error('CLIENT_URL is required in production and must use HTTPS.');
+  }
+
+  if (!isProduction) {
+    parsedOrigins.push(
+      'http://localhost:5173',
+      'http://127.0.0.1:5173',
+      'http://localhost:3000'
+    );
+  }
+
+  return [...new Set(parsedOrigins)];
+};
+
+/**
+ * Validate required runtime configuration before DB connect, HTTP listen, or
+ * worker startup in production. Never includes secret values in error messages.
+ */
+export const validateProductionConfig = (env = process.env) => {
+  const trustProxy = parseTrustProxySetting(env.TRUST_PROXY);
+  const allowedOrigins = parseAllowedOrigins({
+    clientUrl: env.CLIENT_URL,
+    nodeEnv: env.NODE_ENV
+  });
+
+  if (env.NODE_ENV === 'production') {
+    const uri = typeof env.MONGODB_URI === 'string' ? env.MONGODB_URI.trim() : '';
+    if (!uri || (!uri.startsWith('mongodb://') && !uri.startsWith('mongodb+srv://'))) {
+      throw new Error(
+        'MONGODB_URI is required and must be a valid MongoDB URI in production.'
+      );
+    }
+  }
+
+  return { trustProxy, allowedOrigins };
+};
+
 const app = express();
+app.disable('x-powered-by');
+app.set('trust proxy', parseTrustProxySetting(process.env.TRUST_PROXY));
 const PORT = process.env.PORT || 5000;
 const CLIENT_URL = process.env.CLIENT_URL || 'http://localhost:5173';
 
@@ -47,29 +178,74 @@ let activeCleanupTimer = null;
 let activeExpiryTimer = null;
 let shutdownPromise = null;
 
-// CORS configuration
-const allowedOrigins = [
-  process.env.CLIENT_URL,
-  'http://localhost:5173',
-  'http://127.0.0.1:5173',
-  'http://localhost:3000'
-].filter(Boolean);
+// Zero-dependency API security headers middleware.
+// Note: Equivalent headers for the frontend HTML document must be configured
+// and verified at the hosting / reverse-proxy layer in Phase 6.
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('Permissions-Policy', 'microphone=(self), camera=(), geolocation=()');
 
+  // Ensure sensitive note API responses (including errors) are not cached
+  if (req.path.startsWith('/api/notes')) {
+    res.setHeader('Cache-Control', 'no-store');
+  }
+
+  // Emit HSTS only on secure production requests (no includeSubDomains until verified in Phase 6)
+  if (process.env.NODE_ENV === 'production' && req.secure) {
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000');
+  }
+
+  next();
+});
+
+// Application-level HTTPS guard for production API traffic (exempts /api/health).
+// Note: HTTPS must also be enforced at the hosting/reverse-proxy layer; app-level
+// rejection cannot undo plaintext bytes already sent over HTTP.
+app.use((req, res, next) => {
+  if (
+    process.env.NODE_ENV === 'production' &&
+    req.path !== '/api/health' &&
+    !req.secure
+  ) {
+    return res.status(403).json({ error: 'HTTPS is required in production' });
+  }
+  return next();
+});
+
+// CORS configuration (strict exact origins; no localhost fallbacks in production)
 app.use(
   cors({
     origin: (origin, callback) => {
-      // Allow requests with no origin (like mobile apps, curl, or Postman)
-      if (!origin || allowedOrigins.includes(origin)) {
-        callback(null, true);
-      } else {
-        const corsError = new Error('Blocked by CORS policy');
-        corsError.status = 403;
-        callback(corsError);
+      // Allow requests with no origin (like mobile apps, curl, or server-to-server calls)
+      if (!origin) {
+        return callback(null, true);
       }
+
+      let allowedOrigins;
+      try {
+        allowedOrigins = parseAllowedOrigins({
+          clientUrl: process.env.CLIENT_URL,
+          nodeEnv: process.env.NODE_ENV
+        });
+      } catch {
+        const configError = new Error('Blocked by CORS policy');
+        configError.status = 403;
+        return callback(configError);
+      }
+
+      if (allowedOrigins.includes(origin)) {
+        return callback(null, true);
+      }
+
+      const corsError = new Error('Blocked by CORS policy');
+      corsError.status = 403;
+      return callback(corsError);
     },
     credentials: true,
-    methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization', 'Range']
+    methods: ['GET', 'POST', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Range']
   })
 );
 
@@ -154,6 +330,12 @@ export const startServer = async ({
   expiryIntervalMs = DEFAULT_EXPIRY_INTERVAL_MS,
   expiryBatchSize = DEFAULT_EXPIRY_BATCH_SIZE
 } = {}) => {
+  // Validate production configuration BEFORE connecting to MongoDB, listening, or starting workers
+  validateProductionConfig({
+    ...process.env,
+    ...(uri !== undefined ? { MONGODB_URI: uri } : {})
+  });
+
   // Ensure MongoDB is connected and legacy TTL index is migrated before listening or starting workers
   await connectDB(uri);
   try {

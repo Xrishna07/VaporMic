@@ -717,19 +717,53 @@ to listen from permission to destroy.
 `server/src/controllers/noteController.js` -
 `server/src/routes/noteRoutes.js` - `client/src/pages/Home.jsx`
 
-**Work:** - \[ \] Use cryptographically secure random capabilities. - \[
-\] Keep the recipient capability separate from the sender destruction
-capability. - \[ \] Return the sender destruction secret only when the
-note is created. - \[ \] Store hashes of secrets rather than plaintext
-secrets. - \[ \] Ensure the recipient link does not contain the sender
-destruction secret. - \[ \] Do not introduce mandatory user accounts.
+**Work:** - \[x\] Use cryptographically secure random capabilities. - \[x\]
+Keep the recipient capability separate from the sender destruction
+capability. - \[x\] Return the sender destruction secret only when the
+note is created. - \[x\] Store hashes of secrets rather than plaintext
+secrets. - \[x\] Ensure the recipient link does not contain the sender
+destruction secret. - \[x\] Do not introduce mandatory user accounts.
 
-**Testing/verification:** - \[ \] Recipient capability grants only
-recipient permissions. - \[ \] Sender capability grants only sender
-destruction permission. - \[ \] Plaintext sender secrets are not stored
-in MongoDB. - \[ \] Secrets are not exposed in logs or ordinary API
-responses. - \[ \] A recipient cannot derive or use the sender
+**Testing/verification:** - \[x\] Recipient capability grants only
+recipient permissions. - \[x\] Sender capability grants only sender
+destruction permission. - \[x\] Plaintext sender secrets are not stored
+in MongoDB. - \[x\] Secrets are not exposed in logs or ordinary API
+responses. - \[x\] A recipient cannot derive or use the sender
 destruction capability.
+
+**Task 3.1 notes:**
+- Created `server/src/services/tokenService.js` sharing CSPRNG 32-byte
+  base64url token generation, SHA-256 hashing, strict hex-validated
+  `crypto.timingSafeEqual` comparison, cookie parsing, trailing-slash
+  path scoping (`/api/notes/<id>/`), and `HttpOnly` cookie builders.
+- Refactored `server/src/services/playbackService.js` to reuse shared
+  helpers while preserving all existing exports, cookie attributes, and
+  playback behavior.
+- Added `senderTokenHash` (`select: false`, default `null`) to
+  `server/src/models/Note.js`. On `POST /api/notes` (only after
+  `newNote.save()` succeeds), sets `Cache-Control: no-store` and delivers
+  an independent sender token exclusively via the `vapormic_sender`
+  `HttpOnly`, `SameSite=Lax`, `Secure`-in-production cookie scoped to
+  `/api/notes/<id>/` with `Max-Age` capped at `expiresAt - now`.
+- Added `credentials: 'include'` on the `POST /api/notes` upload fetch
+  in `client/src/pages/Home.jsx`. No `server/src/routes/noteRoutes.js`
+  changes were required in Task 3.1.
+- Complete automated backend suite passed **`141/141`** across `10` test
+  files (`9` new tests in `server/tests/tokenCapabilities.test.js`);
+  frontend lint (`0` errors, `8` existing warnings) and production build
+  passed.
+- **Security caveats & pending Task 3.2:**
+  - `POST /api/notes/:id/destroy` remains **unauthenticated** until
+    **Task 3.2** enforces `vapormic_sender` verification and removes the
+    current unauthorized destruction vulnerability.
+  - `HttpOnly` prevents JavaScript from reading the raw token, but does
+    not by itself prevent an XSS payload running in the origin from
+    issuing credentialed requests.
+  - Unit tests verify hash comparison correctness and rejection of
+    malformed inputs, not constant-time execution timing.
+  - Same-site / same-origin proxy deployments work with `SameSite=Lax`;
+    cross-site deployments require proxy routing or `SameSite=None;
+    Secure` evaluation in Task `3.5`.
 
 **Dependencies:** Phase 2 completion.
 
@@ -740,15 +774,58 @@ destruction capability.
 **Files to modify:** - `server/src/controllers/noteController.js` -
 `server/src/routes/noteRoutes.js` - `client/src/pages/Home.jsx`
 
-**Work:** - \[ \] Require the sender destruction capability on the
-manual-destruction endpoint. - \[ \] Keep sender-initiated destruction
-separate from recipient playback completion. - \[ \] Return safe,
+**Work:** - \[x\] Require the sender destruction capability on the
+manual-destruction endpoint. - \[x\] Keep sender-initiated destruction
+separate from recipient playback completion. - \[x\] Return safe,
 consistent responses for invalid, missing, or already-used capabilities.
 
-**Testing/verification:** - \[ \] Correct sender capability can destroy
-the note. - \[ \] Wrong or missing capability is rejected. - \[ \]
-Recipient capability alone cannot manually destroy the note. - \[ \]
+**Testing/verification:** - \[x\] Correct sender capability can destroy
+the note. - \[x\] Wrong or missing capability is rejected. - \[x\]
+Recipient capability alone cannot manually destroy the note. - \[x\]
 Repeated destruction requests are handled safely.
+
+**Task 3.2 notes:**
+- Enforced `vapormic_sender` capability authorization and
+  `isValidNoteId()` validation on `POST /api/notes/:id/destroy`
+  ([noteController.js](server/src/controllers/noteController.js),
+  [noteLifecycleService.js](server/src/services/noteLifecycleService.js)).
+- Verifies `senderTokenHash` and hard expiry **before** path
+  resolution, filesystem access, or state mutation; rejects missing,
+  wrong, empty, malformed, cross-note, playback-only, legacy, expired,
+  and already-deleted requests with generic `404` (`Message expired or
+  destroyed`).
+- Atomic `findOneAndUpdate()` includes `senderTokenHash`, immutable
+  `_id`, `isListened: { $ne: true }` (blocking legacy consumed records),
+  and shared `buildUnexpiredFilter()` covering both missing and `null`
+  `expiresAt`.
+- Restricts sender cleanup-only retries strictly to `DESTROYED` records
+  with `cleanupPending: true` owned by the sender before hard expiry.
+  Retains `vapormic_sender` on recoverable cleanup failures and clears it
+  (`Max-Age=0`, trailing-slash path) only after both file and DB
+  deletion succeed. Background expiry sweeps periodically retry pending
+  cleanup.
+- Complete automated backend suite passed **`152/152`** across `11` test
+  files (`11` new tests in `server/tests/senderDestruction.test.js`,
+  including disallowed-`Origin` CSRF regression check with a valid
+  cookie and full DB/filesystem state checks on concurrent races);
+  frontend lint (`0` errors, `8` existing warnings) and production build
+  passed.
+- **Manual browser verification results (fully verified):**
+  - Fresh upload issued the `vapormic_sender` cookie with no browser
+    cookie warnings.
+  - `HttpOnly`, `SameSite=Lax`, and note-specific cookie path
+    (`/api/notes/<id>/`) were verified.
+  - Unauthorized destruction from Incognito returned `404`.
+  - Authorized destruction from the original sender browser returned
+    `200`.
+  - Refreshing the revoked sharing link displayed `Message Burned`.
+  - Cookie clearing and listener-side burning were **not** separately
+    rechecked manually (both covered by automated backend tests).
+- **Limitations & scope notes:**
+  - Sender revocation cannot immediately revoke in-flight streams or
+    erase already-buffered, downloaded, or heard audio.
+  - Polished sender revocation UI controls remain deferred to Phase 4
+    (Task `4.4`). No frontend files were modified in Task 3.2.
 
 **Dependencies:** Task 3.1 and Phase 2 lifecycle implementation.
 
@@ -762,18 +839,74 @@ and destruction endpoints.
 **Files to modify:** - `server/src/server.js` -
 `server/src/routes/noteRoutes.js` - `server/package.json`
 
-**Work:** - \[ \] Add rate limits to upload and note-creation
-requests. - \[ \] Add appropriate limits to metadata lookup and
-playback-claim requests. - \[ \] Protect streaming, heartbeat
+**Work:** - \[x\] Add rate limits to upload and note-creation
+requests. - \[x\] Add appropriate limits to metadata lookup and
+playback-claim requests. - \[x\] Protect streaming, heartbeat
 (`POST /api/notes/:id/heartbeat`), and destruction endpoints without
-breaking legitimate Range requests. - \[ \] Configure limits through a
+breaking legitimate Range requests. - \[x\] Configure limits through a
 maintainable policy.
 
-**Testing/verification:** - \[ \] Repeated abusive requests are
-limited. - \[ \] Normal note creation and playback remain functional. -
-\[ \] Multiple Range requests from the same authorized playback session
-are not incorrectly blocked. - \[ \] Rate-limit responses are handled by
-the frontend.
+**Testing/verification:** - \[x\] Repeated abusive requests are
+limited. - \[x\] Normal note creation and playback remain functional. -
+\[x\] Multiple Range requests from the same authorized playback session
+are not incorrectly blocked. - \[x\] Rate-limit responses are handled by
+the frontend. *(Metadata `429` screen and retry verified manually;
+native audio stream throttling was not separately tested manually.)*
+
+**Task 3.3 notes:**
+- Installed `express-rate-limit` `^8.7.6` (using named `{ rateLimit,
+  MemoryStore }` exports, default in-memory store, no Redis).
+- Created `server/src/middleware/rateLimit.js` with centralized
+  `RATE_LIMIT_POLICIES` and reusable `createRateLimiter()` factory
+  (`standardHeaders: true`, `legacyHeaders: false`, `Retry-After`,
+  default IPv6-aware key generation, consistent JSON `429` responses,
+  and `resetRateLimiters()` for isolated test cleanup without weakening
+  production defaults).
+- Independent per-IP limits attached per route in
+  `server/src/routes/noteRoutes.js` (with `uploadLimiter` strictly
+  **before** `upload.single('audio')`):
+  - Upload (`POST /api/notes`): `10` / `15 min`
+  - Metadata (`GET /api/notes/:id`): `60` / `1 min`
+  - Claim (`POST /api/notes/:id/claim`): `20` / `1 min`
+  - Stream (`GET /api/notes/:id/stream`): `120` / `1 min`
+  - Heartbeat (`POST /api/notes/:id/heartbeat`): `15` / `1 min`
+  - Complete (`POST /api/notes/:id/complete`): `20` / `1 min`
+  - Destroy (`POST /api/notes/:id/destroy`): `20` / `1 min`
+  - Health (`GET /api/health`): unthrottled
+- Added strict `parseTrustProxySetting()` in `server/src/server.js`
+  (defaults to `false`, accepts only `false` or non-negative integer
+  hop counts, rejects invalid values). Actual trusted proxy hop count
+  **must** be verified against the deployment provider and network
+  topology in **Phase 6** — do not assume `TRUST_PROXY=1` is universally
+  safe.
+- Updated `client/src/pages/Listen.jsx` so metadata HTTP `429` renders
+  a retryable `Too Many Requests` state (`Try Again`) instead of falsely
+  showing `Message Burned or Expired`, and clarified the audio error
+  fallback message so interrupted/throttled streams never falsely mark a
+  note consumed or burned.
+- Automated verification passed: **`158/158`** backend tests across
+  `12` test files (`6` new tests in `server/tests/rateLimit.test.js`),
+  frontend lint (`0` errors, `7` existing warnings — reduced from `8`),
+  production build (`538ms`), and snapshot-based DB/upload isolation
+  (preserving 3 existing manual-test dev recordings untouched).
+- **Manual browser verification results (verified):**
+  - Deliberately exceeded the metadata rate limit in the browser.
+  - `Too Many Requests` screen and `Try Again` button displayed
+    correctly.
+  - After waiting 60 seconds, clicking `Try Again` restored the normal
+    playback screen.
+  - Native audio stream throttling was **not** separately tested
+    manually.
+  - All `158` automated backend tests previously passed.
+- **Limitations:**
+  - Shared public IPs (NAT, campus/office Wi-Fi) share rate-limit
+    buckets.
+  - In-memory counters reset on server restart and are not shared across
+    multiple instances.
+  - IP-based limits do not fully prevent distributed abuse or guarantee
+    a total storage cap.
+  - Rate limiting complements, and never replaces, authentication or
+    authorization.
 
 **Dependencies:** Tasks 1.4, 2.2, 2.3, and 3.1.
 
@@ -785,17 +918,81 @@ resource use.
 **Files to modify:** - `server/src/middleware/upload.js` -
 `server/src/controllers/noteController.js` - `client/src/pages/Home.jsx`
 
-**Work:** - \[ \] Define the accepted audio formats explicitly. - \[ \]
+**Work:** - \[x\] Define the accepted audio formats explicitly. - \[x\]
 Validate file content where practical rather than trusting MIME headers
-alone. - \[ \] Retain the existing 25 MB limit initially. - \[ \] Add a
-maximum recording-duration policy. - \[ \] Reject empty, unsupported,
+alone. - \[x\] Retain the existing 25 MB limit initially. - \[x\] Add a
+maximum recording-duration policy. - \[x\] Reject empty, unsupported,
 spoofed, or oversized uploads with clear errors.
 
-**Testing/verification:** - \[ \] Valid supported audio uploads are
-accepted. - \[ \] Spoofed MIME types are rejected where detectable. - \[
-\] Empty files are rejected. - \[ \] Oversized files are rejected. - \[
-\] Recordings over the configured duration are rejected. - \[ \]
-Frontend displays validation errors clearly.
+**Testing/verification:** - \[x\] Valid supported audio uploads are
+accepted. - \[x\] Spoofed MIME types are rejected where detectable. - \[x\]
+Empty files are rejected. - \[x\] Oversized files are rejected. - \[x\]
+Recordings over the configured duration are rejected. - \[x\]
+Frontend displays validation errors clearly. *(Automated backend tests,
+lint, build, and manual 10-minute recording flow verified; fake-file
+rejection was verified through automated tests, not manually.)*
+
+**Task 3.4 notes:**
+- Centralized `MAX_FILE_SIZE_BYTES` (`25 * 1024 * 1024`),
+  `MAX_DURATION_SECONDS` (`600`), and `HEADER_INSPECTION_BYTES` (`64`)
+  in `server/src/config/audioFormats.js`; reused `MAX_FILE_SIZE_BYTES`
+  in `server/src/middleware/upload.js`.
+- Implemented bounded asynchronous container-header inspection (Node.js
+  `fs.promises.open` + `read`, handle closed in `finally`, slicing
+  strictly to `bytesRead`, zero new dependencies):
+  - WebM (`audio/webm`): EBML ID (`1A 45 DF A3`) + VINT child walk
+    requiring DocType element (`42 82`) strictly equal to `"webm"`
+    (rejects Matroska `.mkv` and arbitrary text containing `"webm"`).
+  - Ogg (`audio/ogg`): RFC 3533 27-byte minimum header, `"OggS"` magic,
+    version `0x00`, valid flag bits (`(byte5 & 0xF8) === 0`), and
+    `page_segments >= 1`.
+  - MP4 (`audio/mp4`): ISO BMFF 16-byte minimum `ftyp` box, box size
+    `>= 16` and 4-byte aligned, conservative audio/MediaRecorder major
+    brand allowlist (`M4A `, `M4B `, `mp41`, `mp42`, `isom`, `iso2`,
+    `iso4`, `iso5`, `iso6`, `dash`; excludes `qt  `, `M4V `).
+- Enforced validation in `createNote()` **before** DB persistence or
+  `vapormic_sender` issuance: `0`-byte files (`400`), finite duration
+  `> 600s` (`400`, preserving Task 1.4 sanitization of negative/non-finite
+  durations to `0`), mismatched/spoofed headers (`415`), and unexpected
+  filesystem read errors (`500`, distinct from `415`), always unlinking
+  rejected uploads and releasing active-upload tracking.
+- Updated `client/src/pages/Home.jsx` to display the `10:00` cap, track
+  actual elapsed time (`Date.now() - recordingStartedAtRef.current`),
+  auto-stop cleanly at `600s` with a duplicate-stop guard, clamp rounded
+  duration to `<= 600`, clean up timers/tracks, and preserve preview,
+  re-record, upload, and error handling.
+- Added synthetic container-header fixture helper
+  `server/tests/helpers/audioFixtures.js` (clearly documented as NOT
+  playable audio) and `8` new tests in
+  `server/tests/uploadValidation.test.js`.
+- Automated verification passed: **`166/166`** backend tests across
+  `13` test files, frontend lint (`0` errors, `7` existing warnings),
+  production build (`481ms`), and snapshot-based DB/upload isolation
+  (all `4` existing manual-test dev recordings untouched).
+- **Manual browser verification results (verified):**
+  - The 10-minute recording limit indicator displayed correctly.
+  - Normal recording, upload, playback, and automatic burn worked
+    successfully.
+  - A full 10-minute recording automatically stopped at the maximum
+    limit.
+  - The maximum recording length notice appeared correctly.
+  - The maximum-length recording uploaded successfully and generated a
+    sharing link.
+  - All `166` automated tests previously passed.
+  - Fake-file rejection was verified through automated tests, **not**
+    manually.
+  - Cross-browser compatibility and actual server-side audio duration
+    verification remain documented limitations.
+- **Limitations:**
+  - Container-header inspection does not prove the entire file is valid,
+    audio-only, or uncorrupted.
+  - Reported duration is client-controlled and can be spoofed; server-side
+    duration parsing is deferred.
+  - Frontend recording timers may be affected by browser background
+    throttling.
+  - Real browser format compatibility must be verified rather than
+    assumed.
+  - Existing stored notes are not retroactively validated.
 
 **Dependencies:** Tasks 1.2, 1.4, and 4.1.
 
@@ -807,26 +1004,85 @@ the intended security model.
 **Files to modify:** - `server/src/server.js` - `server/.env.example` -
 `README.md` - Hosting/reverse-proxy configuration, if present.
 
-**Work:** - \[ \] Require HTTPS in production through the
-deployment/reverse-proxy setup. - \[ \] Configure production CORS
-origins. - \[ \] Keep audio private and accessible only through
-controlled routes. - \[ \] Ensure secrets and capability values are not
-logged. - \[ \] Make retention and security claims match the actual
-implementation. - \[ \] Do not claim E2EE or zero-knowledge behavior
-unless it is implemented and verified.
+**Work:** - \[x\] Require HTTPS in production through the
+deployment/reverse-proxy setup. *(App-level production HTTPS guard
+implemented; live deployment TLS/proxy enforcement deferred to Phase 6.)*
+- \[x\] Configure production CORS origins. - \[x\] Keep audio private
+and accessible only through controlled routes. - \[x\] Ensure secrets
+and capability values are not logged. - \[x\] Make retention and
+security claims match the actual implementation. - \[x\] Do not claim
+E2EE or zero-knowledge behavior unless it is implemented and verified.
 
-**Testing/verification:** - \[ \] Production traffic uses HTTPS. - \[ \]
-Allowed and disallowed CORS origins behave as configured. - \[ \] Audio
-is not publicly accessible through a static path. - \[ \] Logs do not
-contain raw capabilities or secrets. - \[ \] README and UI claims
-accurately describe the security model.
+**Testing/verification:** - \[ \] Production traffic uses HTTPS.
+*(App-level `403` guard & HSTS verified in automated tests; live HTTPS,
+frontend hosting headers, cookie, and proxy topology verification
+deferred to Phase 6.)* - \[x\] Allowed and disallowed CORS origins
+behave as configured. - \[x\] Audio is not publicly accessible through a
+static path. - \[x\] Logs do not contain raw capabilities or secrets. -
+\[x\] README and UI claims accurately describe the security model.
+*(Manual UI wording review completed and final corrections applied;
+automated scan confirmed 0 unsupported claims across `client/src/` and
+`client/index.html`.)*
+
+**Task 3.5 notes:**
+- Added zero-dependency security headers middleware in
+  `server/src/server.js` (`app.disable('x-powered-by')`,
+  `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
+  `Referrer-Policy: no-referrer`, `Permissions-Policy:
+  microphone=(self), camera=(), geolocation=()`, `Cache-Control:
+  no-store` on `/api/notes` responses including errors, and
+  `Strict-Transport-Security: max-age=31536000` only on secure
+  production requests without `includeSubDomains`).
+- Added strict `parseAllowedOrigins()` and `validateProductionConfig()`
+  in `server/src/server.js` (runs before DB connect, HTTP listen, or
+  worker startup): requires `MONGODB_URI` and valid exact HTTPS
+  `CLIENT_URL` origin(s) in production, rejects wildcards/credentials/
+  paths/queries/fragments, removes localhost fallbacks in production,
+  narrows CORS to `GET,POST,OPTIONS` + `Content-Type,Range`, and never
+  leaks credentials in errors.
+- Added app-level production HTTPS guard (`403` on plain HTTP API
+  requests; exempts `GET /api/health` for internal probes). Spoofed
+  `X-Forwarded-Proto` is ignored when `TRUST_PROXY` is `false`.
+- Replaced all unsupported E2EE, zero-knowledge, zero-retention, and
+  absolute-deletion claims across `client/src/App.jsx`,
+  `client/src/components/Header.jsx`, `client/src/pages/Home.jsx`,
+  `client/src/pages/Listen.jsx`, `client/index.html`, and `README.md`
+  without redesigning UI or adding Phase 4 revocation controls.
+- Follow-up manual UI wording review caught and fixed remaining copy:
+  - `client/src/pages/Listen.jsx`: replaced `Play-Once Notice` with
+    `Single-Listener Notice` explaining server-side removal and that
+    previously saved device copies cannot be erased; replaced burned
+    badge `Vaporized` with `Unavailable`.
+  - `client/src/pages/Home.jsx`: replaced `Vaporizes after listening`
+    with `Deleted from server after listening`.
+  - `client/index.html`: updated meta description to accurate
+    single-listen + 24-hour expiry phrasing.
+- Updated `server/.env.example` with all runtime variables and Phase 6
+  warnings.
+- Automated verification passed: **`171/171`** backend tests across
+  `14` test files (`5` new tests in `server/tests/securityConfig.test.js`),
+  frontend lint (`0` errors, `7` existing warnings), and production
+  build (`454ms` after final text-only corrections).
+- **Deferred to Phase 6 (deployment-specific verification):**
+  - Live production HTTPS termination, frontend HTML document security
+    headers at the hosting layer, production cookie behavior, and exact
+    reverse-proxy `TRUST_PROXY` hop count verification (**Phase 6**).
+- **Limitations:**
+  - API security headers alone do not protect the frontend HTML
+    document; equivalent hosting-layer headers are required in Phase 6.
+  - App-level HTTPS rejection cannot undo plaintext transmission already
+    sent over HTTP; hosting/proxy-layer HTTPS redirection is mandatory.
+  - `SameSite=Lax` and CORS alone do not provide complete CSRF
+    protection for cross-site deployments; same-origin proxying is
+    recommended.
 
 **Dependencies:** Tasks 1.1, 3.1, 3.2, and 3.4.
 
-**Phase 3 exit criteria:** - \[ \] Anonymous access is
-capability-controlled. - \[ \] Sender and recipient permissions are
-separated. - \[ \] Sensitive endpoints are rate-limited. - \[ \] Upload
-and transport security policies are enforced. - \[ \] Security and
+**Phase 3 exit criteria:** - \[x\] Anonymous access is
+capability-controlled. - \[x\] Sender and recipient permissions are
+separated. - \[x\] Sensitive endpoints are rate-limited. - \[x\] Upload
+and transport security policies are enforced. *(Live production HTTPS &
+proxy verification deferred to Phase 6.)* - \[x\] Security and
 encryption claims are truthful.
 
 ### Phase 4 --- Frontend reliability and lifecycle integration
@@ -1346,12 +1602,12 @@ after its exit criteria are met.
     -   [x] 2.4b Add authenticated playback heartbeat
     -   [x] 2.5 Implement reliable 24-hour expiry
     -   [x] 2.6 Add orphan-file recovery
--   [ ] **Phase 3 --- Anonymous security and authorization**
-    -   [ ] 3.1 Add separate recipient and sender capabilities
-    -   [ ] 3.2 Secure sender-initiated destruction
-    -   [ ] 3.3 Add rate limiting
-    -   [ ] 3.4 Strengthen upload validation and resource limits
-    -   [ ] 3.5 Secure transport and production security configuration
+-   [x] **Phase 3 --- Anonymous security and authorization**
+    -   [x] 3.1 Add separate recipient and sender capabilities
+    -   [x] 3.2 Secure sender-initiated destruction
+    -   [x] 3.3 Add rate limiting
+    -   [x] 3.4 Strengthen upload validation and resource limits
+    -   [x] 3.5 Secure transport and production security configuration
 -   [ ] **Phase 4 --- Frontend reliability**
     -   [ ] 4.1 Harden recording and preview behavior
     -   [ ] 4.2 Improve upload status and error handling

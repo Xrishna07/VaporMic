@@ -4,8 +4,10 @@ import { nanoid } from 'nanoid';
 import Note from '../models/Note.js';
 import { resolveUploadFilePath } from '../config/paths.js';
 import {
+  MAX_DURATION_SECONDS,
   getSupportedAudioFormat,
   getContentTypeForNote,
+  validateUploadedAudioFile,
   SUPPORTED_CONTENT_TYPES
 } from '../config/audioFormats.js';
 import {
@@ -15,6 +17,13 @@ import {
   getEffectiveExpiresAt,
   isNoteUnavailable
 } from '../config/noteLifecycle.js';
+import {
+  generateCapabilityToken,
+  hashCapabilityToken,
+  extractSenderToken,
+  buildSenderCookie,
+  buildClearSenderCookie
+} from '../services/tokenService.js';
 import {
   isValidNoteId,
   extractPlaybackToken,
@@ -176,14 +185,40 @@ export const createNote = async (req, res) => {
       });
     }
 
+    if (req.file.size === 0) {
+      safeCleanupUploadedFile(req.file.path);
+      return res.status(400).json({ error: 'Audio file cannot be empty' });
+    }
+
     const customId = nanoid(10);
     // Relative path to uploaded file in uploads/
     const relativeFilePath = path.join('uploads', req.file.filename);
     const rawDuration = Number(req.body.duration);
+    if (Number.isFinite(rawDuration) && rawDuration > MAX_DURATION_SECONDS) {
+      safeCleanupUploadedFile(req.file.path);
+      return res.status(400).json({
+        error: `Recording exceeds maximum allowed duration of ${MAX_DURATION_SECONDS} seconds`
+      });
+    }
     const duration = Number.isFinite(rawDuration) && rawDuration >= 0 ? rawDuration : 0;
+
+    // Validate bounded leading container header against declared MIME type.
+    // Unexpected filesystem errors propagate to the outer catch (500), distinct from 415.
+    const headerValidation = await validateUploadedAudioFile(
+      req.file.path,
+      format.contentType
+    );
+    if (!headerValidation.valid) {
+      safeCleanupUploadedFile(req.file.path);
+      return res.status(415).json({
+        error: 'Uploaded file content does not match a supported audio format'
+      });
+    }
 
     const createdAt = new Date();
     const expiresAt = computeNoteExpiresAt(createdAt);
+    const senderToken = generateCapabilityToken();
+    const senderTokenHash = hashCapabilityToken(senderToken);
 
     const newNote = new Note({
       customId,
@@ -192,11 +227,24 @@ export const createNote = async (req, res) => {
       duration,
       status: NOTE_STATUS.AVAILABLE,
       isListened: false,
+      senderTokenHash,
       createdAt,
       expiresAt
     });
 
     await newNote.save();
+
+    // Deliver the raw sender capability exclusively via an HttpOnly note-scoped cookie
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader(
+      'Set-Cookie',
+      buildSenderCookie({
+        noteId: customId,
+        token: senderToken,
+        expiresAt,
+        now: createdAt
+      })
+    );
 
     return res.status(201).json({
       success: true,
@@ -512,12 +560,26 @@ export const completeNote = async (req, res) => {
 /**
  * @route   POST /api/notes/:id/destroy
  * @desc    Permanently destroy a note and remove audio/metadata.
- *          NOTE: Remains unauthenticated until Phase 3 Tasks 3.1-3.2 add sender authorization.
+ *          Requires the owning sender's HttpOnly `vapormic_sender` cookie.
  */
 export const destroyNote = async (req, res) => {
   try {
     const { id } = req.params;
-    const result = await destroyNoteById({ noteId: id, now: new Date() });
+    if (!isValidNoteId(id)) {
+      return res.status(400).json({ error: 'Invalid note ID' });
+    }
+
+    const rawSenderToken = extractSenderToken(req);
+    const result = await destroyNoteById({
+      noteId: id,
+      rawSenderToken,
+      now: new Date()
+    });
+
+    if (result.clearCookie) {
+      res.setHeader('Set-Cookie', buildClearSenderCookie(id));
+    }
+
     return res
       .status(result.statusCode)
       .json(result.ok ? result.body : { error: result.error });

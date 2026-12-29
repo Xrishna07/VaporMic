@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL || '';
+const MAX_DURATION_SECONDS = 600; // 10 minutes (matches server policy)
 
 const RECORDING_MIME_CANDIDATES = [
   'audio/webm;codecs=opus',
@@ -50,12 +51,15 @@ export default function Home() {
   const [shareableUrl, setShareableUrl] = useState('');
   const [noteId, setNoteId] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
+  const [limitNotice, setLimitNotice] = useState('');
   const [audioVisualBars, setAudioVisualBars] = useState([20, 30, 45, 60, 40, 25, 35, 50]);
 
   // Refs
   const mediaRecorderRef = useRef(null);
   const audioChunksRef = useRef([]);
   const timerIntervalRef = useRef(null);
+  const recordingStartedAtRef = useRef(null);
+  const isStoppingRef = useRef(false);
   const previewAudioRef = useRef(null);
   const audioContextRef = useRef(null);
   const analyserRef = useRef(null);
@@ -86,9 +90,51 @@ export default function Home() {
     };
   }, [audioUrl]);
 
+  // Stop recording (guarded against duplicate stop calls; uses actual elapsed time)
+  const stopRecording = (reachedLimit = false) => {
+    if (isStoppingRef.current) return;
+    isStoppingRef.current = true;
+
+    clearInterval(timerIntervalRef.current);
+    timerIntervalRef.current = null;
+    if (animationFrameRef.current) {
+      cancelAnimationFrame(animationFrameRef.current);
+      animationFrameRef.current = null;
+    }
+    if (audioContextRef.current && audioContextRef.current.state !== 'closed') {
+      audioContextRef.current.close().catch(() => {});
+    }
+
+    const startedAt = recordingStartedAtRef.current;
+    recordingStartedAtRef.current = null;
+    const rawElapsed = startedAt
+      ? Math.max(0, (Date.now() - startedAt) / 1000)
+      : recordingTime;
+    const clampedDuration = Math.min(
+      MAX_DURATION_SECONDS,
+      Math.round(rawElapsed * 100) / 100
+    );
+
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state === 'recording') {
+      mediaRecorderRef.current.stop();
+    } else if (streamRef.current) {
+      streamRef.current.getTracks().forEach((track) => track.stop());
+      streamRef.current = null;
+    }
+
+    if (reachedLimit) {
+      setLimitNotice('Maximum recording length (10:00) reached. Recording stopped automatically.');
+    }
+    setRecordingTime(Math.floor(clampedDuration));
+    setDuration(clampedDuration);
+    setStatus('preview');
+  };
+
   // Start audio recording
   const startRecording = async () => {
     setErrorMsg('');
+    setLimitNotice('');
+    isStoppingRef.current = false;
     try {
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
         throw new Error('Audio recording is not supported in this browser.');
@@ -200,12 +246,21 @@ export default function Home() {
       }
 
       mediaRecorder.start(200); // 200ms slice chunks
+      recordingStartedAtRef.current = Date.now();
       setStatus('recording');
       setRecordingTime(0);
 
       timerIntervalRef.current = setInterval(() => {
-        setRecordingTime((prev) => prev + 1);
-      }, 1000);
+        if (!recordingStartedAtRef.current) return;
+        const elapsedSeconds = Math.floor(
+          (Date.now() - recordingStartedAtRef.current) / 1000
+        );
+        const clamped = Math.min(MAX_DURATION_SECONDS, elapsedSeconds);
+        setRecordingTime(clamped);
+        if (elapsedSeconds >= MAX_DURATION_SECONDS) {
+          stopRecording(true);
+        }
+      }, 250);
     } catch (err) {
       console.error('Microphone access failed:', err);
       setErrorMsg(
@@ -215,23 +270,12 @@ export default function Home() {
     }
   };
 
-  // Stop recording
-  const stopRecording = () => {
-    if (mediaRecorderRef.current && mediaRecorderRef.current.state === 'recording') {
-      mediaRecorderRef.current.stop();
-    }
-    clearInterval(timerIntervalRef.current);
-    if (animationFrameRef.current) cancelAnimationFrame(animationFrameRef.current);
-    if (audioContextRef.current && audioContextRef.current.state !== 'closed') {
-      audioContextRef.current.close().catch(() => {});
-    }
-
-    setDuration(recordingTime);
-    setStatus('preview');
-  };
-
   // Discard and re-record
   const handleReset = () => {
+    clearInterval(timerIntervalRef.current);
+    timerIntervalRef.current = null;
+    recordingStartedAtRef.current = null;
+    isStoppingRef.current = false;
     if (previewAudioRef.current) {
       previewAudioRef.current.pause();
     }
@@ -246,6 +290,7 @@ export default function Home() {
     setPreviewProgress(0);
     setPreviewCurrentTime(0);
     setErrorMsg('');
+    setLimitNotice('');
     setStatus('idle');
   };
 
@@ -317,7 +362,8 @@ export default function Home() {
 
       const response = await fetch(`${API_BASE}/api/notes`, {
         method: 'POST',
-        body: formData
+        body: formData,
+        credentials: 'include'
       });
 
       const data = await response.json();
@@ -366,7 +412,7 @@ export default function Home() {
         <Flame className="w-3.5 h-3.5 text-rose-500 animate-pulse" />
         <span className="font-medium">One-Time Playback</span>
         <span className="text-zinc-600">•</span>
-        <span className="text-zinc-400">Vaporizes after listening</span>
+        <span className="text-zinc-400">Deleted from server after listening</span>
       </div>
 
       {/* Main Glass Card */}
@@ -408,15 +454,15 @@ export default function Home() {
               Ready to record your note?
             </h2>
             <p className="text-zinc-400 text-xs sm:text-sm mt-2 max-w-sm">
-              Speak freely. Once the recipient listens to this note, it vanishes permanently from existence.
+              Share a temporary voice note. Once the recipient finishes listening, the server deletes its stored copy. Notes also expire automatically after 24 hours.
             </p>
 
             <div className="mt-8 grid grid-cols-2 gap-3 w-full max-w-sm text-left">
               <div className="p-3.5 rounded-2xl bg-zinc-950/60 border border-zinc-800/60 flex items-start gap-2.5">
                 <Flame className="w-4 h-4 text-rose-500 mt-0.5 shrink-0" />
                 <div>
-                  <p className="text-xs font-semibold text-zinc-200">Burn on Listen</p>
-                  <p className="text-[11px] text-zinc-400">Destroyed the millisecond audio finishes.</p>
+                  <p className="text-xs font-semibold text-zinc-200">Single-Listen</p>
+                  <p className="text-[11px] text-zinc-400">Server copy is deleted after playback finishes.</p>
                 </div>
               </div>
               <div className="p-3.5 rounded-2xl bg-zinc-950/60 border border-zinc-800/60 flex items-start gap-2.5">
@@ -452,9 +498,12 @@ export default function Home() {
               ))}
             </div>
 
-            {/* Live Timer */}
+            {/* Live Timer with 10-minute cap */}
             <div className="text-3xl sm:text-4xl font-mono font-bold text-white tracking-widest mb-1">
               {formatTime(recordingTime)}
+              <span className="text-lg sm:text-xl text-zinc-500 font-medium">
+                {' '}/ {formatTime(MAX_DURATION_SECONDS)}
+              </span>
             </div>
             <p className="text-xs text-rose-400 font-medium flex items-center gap-1.5 mb-8">
               <span className="w-2 h-2 rounded-full bg-rose-500 animate-ping"></span>
@@ -463,7 +512,7 @@ export default function Home() {
 
             {/* Stop Button */}
             <button
-              onClick={stopRecording}
+              onClick={() => stopRecording(false)}
               className="px-8 py-3.5 rounded-2xl bg-zinc-800 hover:bg-zinc-700 active:bg-zinc-600 text-white font-semibold flex items-center gap-2.5 shadow-xl transition-all cursor-pointer border border-zinc-700/60"
             >
               <Square className="w-4 h-4 fill-rose-500 text-rose-500" />
@@ -483,6 +532,12 @@ export default function Home() {
             <p className="text-zinc-400 text-xs sm:text-sm mt-1 mb-6">
               Listen to the preview or re-record before generating your secret link.
             </p>
+
+            {limitNotice && (
+              <div className="w-full mb-4 p-3 rounded-xl bg-amber-950/40 border border-amber-800/60 text-amber-200 text-xs">
+                {limitNotice}
+              </div>
+            )}
 
             {/* Hidden Native Audio Element for Preview */}
             {audioUrl && (
@@ -556,7 +611,7 @@ export default function Home() {
               <div className="w-16 h-16 rounded-full border-4 border-zinc-800 border-t-rose-500 animate-spin"></div>
               <Sparkles className="w-6 h-6 text-rose-400 absolute inset-0 m-auto animate-pulse" />
             </div>
-            <h3 className="text-lg font-bold text-white">Encrypting & Storing Note</h3>
+            <h3 className="text-lg font-bold text-white">Uploading &amp; Storing Note</h3>
             <p className="text-zinc-400 text-xs sm:text-sm mt-1 max-w-xs">
               Preparing your single-listen ephemeral voice capsule...
             </p>
@@ -574,7 +629,7 @@ export default function Home() {
               Secret Link Generated!
             </h3>
             <p className="text-zinc-400 text-xs sm:text-sm mt-1 mb-6 max-w-sm">
-              Share this one-time link. As soon as the recipient finishes playback, the note is incinerated forever.
+              Share this single-listen link. Once the recipient finishes playback, the server removes its stored copy.
             </p>
 
             {/* Link Box with Copy Button */}
@@ -654,7 +709,7 @@ export default function Home() {
       {/* Security notice footer */}
       <div className="mt-8 text-center text-xs text-zinc-500 max-w-sm flex items-center justify-center gap-1.5">
         <ShieldCheck className="w-4 h-4 text-zinc-400" />
-        <span>End-to-end ephemeral delivery. No tracking, zero persistence.</span>
+        <span>Temporary server-side storage with single-listener playback and 24-hour expiry.</span>
       </div>
     </div>
   );

@@ -37,7 +37,7 @@ export default function Header() {
           </div>
           <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-950/40 border border-emerald-800/50 text-emerald-400 font-medium">
             <Shield className="w-3.5 h-3.5 text-emerald-400" />
-            <span>Zero Retention</span>
+            <span>Auto-Expiring</span>
           </div>
         </div>
       </div>

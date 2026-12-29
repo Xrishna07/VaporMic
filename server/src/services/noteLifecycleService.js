@@ -4,13 +4,29 @@ import { resolveUploadFilePath } from '../config/paths.js';
 import {
   NOTE_STATUS,
   NOTE_TTL_MS,
-  TERMINAL_STATUSES,
   isNoteExpired
 } from '../config/noteLifecycle.js';
+import {
+  hashCapabilityToken,
+  verifySenderToken
+} from './tokenService.js';
 import {
   hashPlaybackToken,
   verifySessionHash
 } from './playbackService.js';
+
+const buildUnexpiredFilter = (now) => {
+  const legacyExpiryCutoff = new Date(now.getTime() - NOTE_TTL_MS);
+  return {
+    $or: [
+      { expiresAt: { $gt: now } },
+      {
+        $or: [{ expiresAt: { $exists: false } }, { expiresAt: null }],
+        createdAt: { $gt: legacyExpiryCutoff }
+      }
+    ]
+  };
+};
 
 /**
  * Safely delete a note's physical audio file asynchronously.
@@ -99,8 +115,6 @@ export const completePlaybackNote = async ({
     };
   }
 
-  const legacyExpiryCutoff = new Date(now.getTime() - NOTE_TTL_MS);
-
   // 1. Attempt atomic initial transition: RESERVED -> CONSUMED
   let noteToClean = await Note.findOneAndUpdate(
     {
@@ -110,13 +124,7 @@ export const completePlaybackNote = async ({
       isListened: { $ne: true },
       playbackSessionHash: existingNote.playbackSessionHash,
       playbackLeaseExpiresAt: { $gt: now },
-      $or: [
-        { expiresAt: { $gt: now } },
-        {
-          expiresAt: { $exists: false },
-          createdAt: { $gt: legacyExpiryCutoff }
-        }
-      ]
+      ...buildUnexpiredFilter(now)
     },
     {
       $set: {
@@ -188,30 +196,66 @@ export const completePlaybackNote = async ({
 };
 
 /**
- * Destroy a note by ID (manual/legacy destruction endpoint).
+ * Destroy a note by ID on behalf of its authorized sender.
  *
- * NOTE: Remains unauthenticated until Phase 3 Tasks 3.1-3.2 implement sender
- * capability authorization. Do not treat Task 2.4 as securing sender auth.
- *
- * - Transitions AVAILABLE or RESERVED to DESTROYED before physical deletion so
- *   failed file deletion never leaves the note claimable or streamable.
- * - Retries cleanup on already-terminal records with cleanupPending: true.
+ * - Authenticates `rawSenderToken` against `senderTokenHash` and checks hard
+ *   expiry BEFORE any path resolution, filesystem access, or state mutation.
+ * - Fails closed for legacy notes missing `senderTokenHash`.
+ * - Atomically transitions unlistened AVAILABLE/RESERVED notes to DESTROYED
+ *   (including verified `senderTokenHash` and unexpired conditions in the query).
+ * - Restricts cleanup-only retries strictly to DESTROYED records with
+ *   `cleanupPending: true` owned by the sender before hard expiry.
+ * - Returns generic 404 for missing, unauthorized, expired, or already-deleted
+ *   notes; retains the sender cookie on recoverable cleanup failures and clears
+ *   it only after full file and database deletion.
  */
-export const destroyNoteById = async ({ noteId, now = new Date() }) => {
-  const existingNote = await Note.findOne({ customId: noteId });
-  if (!existingNote) {
-    return { ok: true, statusCode: 200, body: { success: true } };
+export const destroyNoteById = async ({
+  noteId,
+  rawSenderToken,
+  now = new Date()
+}) => {
+  const candidateHash = hashCapabilityToken(rawSenderToken);
+  if (!candidateHash) {
+    return {
+      ok: false,
+      statusCode: 404,
+      error: 'Message expired or destroyed',
+      clearCookie: false
+    };
   }
 
-  // Validate stored file path before mutating lifecycle state
+  const existingNote = await Note.findOne({ customId: noteId }).select('+senderTokenHash');
+  if (
+    !existingNote ||
+    !verifySenderToken(existingNote, rawSenderToken) ||
+    isNoteExpired(existingNote, now)
+  ) {
+    return {
+      ok: false,
+      statusCode: 404,
+      error: 'Message expired or destroyed',
+      clearCookie: false
+    };
+  }
+
+  // Validate stored file path only AFTER sender authorization & expiry verification
   resolveUploadFilePath(existingNote.filePath);
 
+  // 1. Atomic initial transition: AVAILABLE/RESERVED (unlistened) -> DESTROYED
   let targetNote = await Note.findOneAndUpdate(
     {
       _id: existingNote._id,
-      $or: [
-        { status: { $in: [NOTE_STATUS.AVAILABLE, NOTE_STATUS.RESERVED] } },
-        { status: { $exists: false } }
+      customId: noteId,
+      senderTokenHash: existingNote.senderTokenHash,
+      isListened: { $ne: true },
+      $and: [
+        {
+          $or: [
+            { status: { $in: [NOTE_STATUS.AVAILABLE, NOTE_STATUS.RESERVED] } },
+            { status: { $exists: false } }
+          ]
+        },
+        buildUnexpiredFilter(now)
       ]
     },
     {
@@ -226,38 +270,49 @@ export const destroyNoteById = async ({ noteId, now = new Date() }) => {
     { new: true }
   );
 
+  // 2. Cleanup-only retry strictly for DESTROYED + cleanupPending: true owned by sender before hard expiry
   if (!targetNote) {
-    targetNote = await Note.findOne({
-      _id: existingNote._id,
-      status: { $in: TERMINAL_STATUSES },
-      cleanupPending: true
-    });
+    const latest = await Note.findOne({ _id: existingNote._id }).select('+senderTokenHash');
+    if (
+      !latest ||
+      isNoteExpired(latest, now) ||
+      !verifySenderToken(latest, rawSenderToken) ||
+      latest.status !== NOTE_STATUS.DESTROYED ||
+      latest.cleanupPending !== true
+    ) {
+      return {
+        ok: false,
+        statusCode: 404,
+        error: 'Message expired or destroyed',
+        clearCookie: false
+      };
+    }
+    targetNote = latest;
   }
 
-  // Already deleted concurrently
-  if (!targetNote) {
-    return { ok: true, statusCode: 200, body: { success: true } };
-  }
-
+  // 3. Delete physical file first (ENOENT treated as already deleted)
   const unlinkResult = await deleteNoteFileSafely(targetNote.filePath);
   if (!unlinkResult.deleted) {
     return {
       ok: false,
       statusCode: 500,
-      error: 'Failed to delete audio file; note retained for retry'
+      error: 'Failed to delete audio file; note retained for retry',
+      clearCookie: false
     };
   }
 
+  // 4. Delete MongoDB record strictly by immutable _id and DESTROYED status
   try {
-    await deleteTerminalNoteRecord(targetNote, TERMINAL_STATUSES);
+    await deleteTerminalNoteRecord(targetNote, [NOTE_STATUS.DESTROYED]);
   } catch (dbError) {
     console.error('[Destroy] Failed to remove destroyed note record:', dbError.message);
     return {
       ok: false,
       statusCode: 500,
-      error: 'Audio deleted; database cleanup pending retry'
+      error: 'Audio deleted; database cleanup pending retry',
+      clearCookie: false
     };
   }
 
-  return { ok: true, statusCode: 200, body: { success: true } };
+  return { ok: true, statusCode: 200, body: { success: true }, clearCookie: true };
 };

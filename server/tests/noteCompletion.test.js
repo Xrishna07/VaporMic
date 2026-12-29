@@ -11,6 +11,7 @@ import {
   hashPlaybackToken,
   buildClearPlaybackCookie
 } from '../src/services/playbackService.js';
+import { SENDER_COOKIE_NAME, hashCapabilityToken } from '../src/services/tokenService.js';
 
 const HOUR_MS = 60 * 60 * 1000;
 
@@ -329,7 +330,12 @@ describe('Secure playback completion and recoverable cleanup (Task 2.4)', () => 
   });
 
   it('transitions /destroy to DESTROYED before unlink so failed deletion leaves note inaccessible', async () => {
-    const { customId, filePath } = await seedNote({ customId: 'dst_eacces' });
+    const rawSenderToken = 'sender-token-eacces-test';
+    const senderCookiePair = `${SENDER_COOKIE_NAME}=${rawSenderToken}`;
+    const { customId, filePath } = await seedNote({
+      customId: 'dst_eacces',
+      senderTokenHash: hashCapabilityToken(rawSenderToken)
+    });
     const ownerCookie = await claimNote(customId);
 
     const unlinkSpy = vi.spyOn(fs.promises, 'unlink').mockImplementationOnce(async () => {
@@ -338,7 +344,9 @@ describe('Secure playback completion and recoverable cleanup (Task 2.4)', () => 
       throw err;
     });
 
-    const failRes = await request(app).post(`/api/notes/${customId}/destroy`);
+    const failRes = await request(app)
+      .post(`/api/notes/${customId}/destroy`)
+      .set('Cookie', senderCookiePair);
     expect(failRes.status).toBe(500);
     expect(failRes.body.error).not.toContain(filePath);
 
@@ -361,25 +369,35 @@ describe('Secure playback completion and recoverable cleanup (Task 2.4)', () => 
 
     // Retry clears both file and record
     unlinkSpy.mockRestore();
-    const retryRes = await request(app).post(`/api/notes/${customId}/destroy`);
+    const retryRes = await request(app)
+      .post(`/api/notes/${customId}/destroy`)
+      .set('Cookie', senderCookiePair);
     expect(retryRes.status).toBe(200);
     expect(fs.existsSync(filePath)).toBe(false);
     expect(await Note.countDocuments({ customId })).toBe(0);
   });
 
   it('handles concurrent /complete and /destroy consistently without orphans', async () => {
-    const { customId, filePath } = await seedNote({ customId: 'cmp_vs_dst' });
+    const rawSenderToken = 'sender-token-concurrent-test';
+    const senderCookiePair = `${SENDER_COOKIE_NAME}=${rawSenderToken}`;
+    const { customId, filePath } = await seedNote({
+      customId: 'cmp_vs_dst',
+      senderTokenHash: hashCapabilityToken(rawSenderToken)
+    });
     const ownerCookie = await claimNote(customId);
 
     const [completeRes, destroyRes] = await Promise.all([
       request(app)
         .post(`/api/notes/${customId}/complete`)
         .set('Cookie', ownerCookie.rawCookiePair),
-      request(app).post(`/api/notes/${customId}/destroy`)
+      request(app)
+        .post(`/api/notes/${customId}/destroy`)
+        .set('Cookie', senderCookiePair)
     ]);
 
     expect([200, 404]).toContain(completeRes.status);
-    expect(destroyRes.status).toBe(200);
+    expect([200, 404]).toContain(destroyRes.status);
+    expect([completeRes.status, destroyRes.status]).toContain(200);
     expect(fs.existsSync(filePath)).toBe(false);
     expect(await Note.countDocuments({ customId })).toBe(0);
   });

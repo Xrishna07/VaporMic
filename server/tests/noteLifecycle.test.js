@@ -4,6 +4,7 @@ import request from 'supertest';
 import { describe, it, expect } from 'vitest';
 import app from '../src/server.js';
 import Note from '../src/models/Note.js';
+import { makeSyntheticWebmBuffer } from './helpers/audioFixtures.js';
 import { getUploadsDir } from '../src/config/paths.js';
 import {
   NOTE_STATUS,
@@ -220,7 +221,7 @@ describe('Lifecycle integration with API and MongoDB (Task 2.1)', () => {
     const before = Date.now();
     const createRes = await request(app)
       .post('/api/notes')
-      .attach('audio', Buffer.from('test-audio-bytes'), {
+      .attach('audio', makeSyntheticWebmBuffer('test-audio-bytes'), {
         filename: 'note.webm',
         contentType: 'audio/webm'
       })

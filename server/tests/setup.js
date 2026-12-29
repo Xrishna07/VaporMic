@@ -5,6 +5,7 @@ import { fileURLToPath } from 'url';
 import mongoose from 'mongoose';
 import { beforeAll, afterEach, afterAll } from 'vitest';
 import Note from '../src/models/Note.js';
+import { resetRateLimiters } from '../src/middleware/rateLimit.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -97,6 +98,7 @@ afterEach(async () => {
   // Verify database safety before every destructive cleanup operation.
   assertSafeTestDatabase();
   await Note.deleteMany({});
+  await resetRateLimiters();
 
   // Verify temp upload directory isolation before deleting test files.
   assertSafeTempUploadsDir(tempUploadsDir);

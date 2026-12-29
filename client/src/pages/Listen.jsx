@@ -30,6 +30,7 @@ export default function Listen() {
   const [isBurning, setIsBurning] = useState(false);
   const [hasClaimed, setHasClaimed] = useState(false);
   const [isClaiming, setIsClaiming] = useState(false);
+  const [verifyAttempt, setVerifyAttempt] = useState(0);
   const [streamUrl, setStreamUrl] = useState('');
   const [playbackError, setPlaybackError] = useState('');
   const [completionError, setCompletionError] = useState('');
@@ -124,9 +125,17 @@ export default function Listen() {
     const verifyNote = async () => {
       try {
         const response = await fetch(`${API_BASE}/api/notes/${id}`);
-        const data = await response.json();
+        const data = await response.json().catch(() => ({}));
 
         if (!isMounted) return;
+
+        if (response.status === 429) {
+          setStatus('rate_limited');
+          setErrorMessage(
+            data.error || 'Too many requests. Please wait a moment and try again.'
+          );
+          return;
+        }
 
         if (response.status === 404 || !response.ok) {
           setStatus('burned');
@@ -157,7 +166,7 @@ export default function Listen() {
         audioRef.current.src = '';
       }
     };
-  }, [id]);
+  }, [id, verifyAttempt]);
 
   // Keep the 5-minute lease alive during active playback (including buffered playback)
   useEffect(() => {
@@ -334,7 +343,7 @@ export default function Listen() {
     if (audioRef.current) {
       audioRef.current.pause();
     }
-    setPlaybackError('Playback session expired or unavailable.');
+    setPlaybackError('Playback was interrupted or temporarily unavailable. Please try resuming.');
     setStatus('paused');
   };
 
@@ -380,6 +389,37 @@ export default function Listen() {
         </div>
       )}
 
+      {/* RATE LIMITED STATE (retryable; never falsely labeled burned) */}
+      {status === 'rate_limited' && (
+        <div className="w-full bg-zinc-900/60 border border-amber-800/70 rounded-3xl p-8 sm:p-10 backdrop-blur-xl text-center flex flex-col items-center relative overflow-hidden shadow-2xl">
+          <div className="relative mb-6">
+            <div className="w-20 h-20 rounded-2xl bg-zinc-950/80 border border-amber-700/60 flex items-center justify-center text-amber-400 shadow-xl">
+              <AlertTriangle className="w-10 h-10" />
+            </div>
+          </div>
+
+          <h2 className="text-2xl sm:text-3xl font-extrabold text-white tracking-tight">
+            Too Many Requests
+          </h2>
+
+          <p className="text-zinc-300 text-xs sm:text-sm mt-3 max-w-md leading-relaxed">
+            {errorMessage || 'Too many requests. Please wait a moment and try again.'}
+          </p>
+
+          <div className="mt-8 pt-6 border-t border-zinc-800/80 w-full flex flex-col sm:flex-row items-center justify-center gap-3">
+            <button
+              onClick={() => {
+                setStatus('checking');
+                setVerifyAttempt((prev) => prev + 1);
+              }}
+              className="w-full sm:w-auto px-6 py-3 rounded-xl bg-amber-600 hover:bg-amber-500 text-white font-semibold text-xs sm:text-sm flex items-center justify-center gap-2 shadow-lg transition-all cursor-pointer"
+            >
+              <span>Try Again</span>
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* BURNED / EXPIRED STATE */}
       {status === 'burned' && (
         <div className="w-full bg-zinc-900/60 border border-zinc-800/90 rounded-3xl p-8 sm:p-10 backdrop-blur-xl text-center flex flex-col items-center relative overflow-hidden shadow-2xl">
@@ -394,7 +434,7 @@ export default function Listen() {
 
           <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-rose-950/40 border border-rose-800/50 text-rose-400 text-xs font-semibold uppercase tracking-wider mb-3">
             <ShieldAlert className="w-3.5 h-3.5" />
-            <span>Vaporized</span>
+            <span>Unavailable</span>
           </div>
 
           <h2 className="text-2xl sm:text-3xl font-extrabold text-white tracking-tight">
@@ -402,7 +442,7 @@ export default function Listen() {
           </h2>
 
           <p className="text-zinc-400 text-xs sm:text-sm mt-3 max-w-md leading-relaxed">
-            This voice note has either already been listened to and self-destructed, or its 24-hour lifetime expired. It has been permanently purged from all servers and storage.
+            This voice note is no longer available. It may have already been listened to, revoked by the sender, or expired after 24 hours. Copies already buffered or saved by a device cannot be erased.
           </p>
 
           <div className="mt-8 pt-6 border-t border-zinc-800/80 w-full flex flex-col sm:flex-row items-center justify-center gap-3">
@@ -465,9 +505,9 @@ export default function Listen() {
           <div className="mb-6 p-4 rounded-2xl bg-amber-950/30 border border-amber-800/50 text-amber-200/90 text-xs flex items-start gap-3">
             <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
             <div>
-              <p className="font-semibold text-amber-300">Play-Once Notice</p>
+              <p className="font-semibold text-amber-300">Single-Listener Notice</p>
               <p className="mt-0.5 text-amber-300/80 leading-relaxed">
-                This note will self-destruct permanently the moment it finishes playing. You cannot replay it once finished.
+                Only one listener can claim this voice note. Once playback finishes, the note becomes unavailable and the server removes its stored copy. Previously saved device copies cannot be erased.
               </p>
             </div>
           </div>

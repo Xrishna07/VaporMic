@@ -7,6 +7,7 @@ import {
   untrackActiveUpload
 } from '../config/paths.js';
 import {
+  MAX_FILE_SIZE_BYTES,
   getSupportedAudioFormat,
   SUPPORTED_CONTENT_TYPES
 } from '../config/audioFormats.js';
@@ -83,7 +84,7 @@ export const upload = multer({
   storage,
   fileFilter,
   limits: {
-    fileSize: 25 * 1024 * 1024 // 25 MB max limit
+    fileSize: MAX_FILE_SIZE_BYTES // Centralized 25 MB limit
   }
 });
 

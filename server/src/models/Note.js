@@ -49,6 +49,12 @@ const noteSchema = new mongoose.Schema({
     default: null,
     select: false
   },
+  // Hashed sender revocation capability (never returned in default queries)
+  senderTokenHash: {
+    type: String,
+    default: null,
+    select: false
+  },
   consumedAt: {
     type: Date,
     default: null

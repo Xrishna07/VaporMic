@@ -1,7 +1,11 @@
 import multer from 'multer';
 import fs from 'fs';
 import { nanoid } from 'nanoid';
-import { getUploadsDir } from '../config/paths.js';
+import {
+  getUploadsDir,
+  trackActiveUpload,
+  untrackActiveUpload
+} from '../config/paths.js';
 import {
   getSupportedAudioFormat,
   SUPPORTED_CONTENT_TYPES
@@ -41,6 +45,26 @@ const storage = multer.diskStorage({
       return cb(createUnsupportedFormatError());
     }
     const uniqueName = `note-${Date.now()}-${nanoid(6)}${format.extension}`;
+    trackActiveUpload(uniqueName);
+
+    let released = false;
+    const releaseUploadTracking = () => {
+      if (released) return;
+      released = true;
+      untrackActiveUpload(uniqueName);
+    };
+
+    file.releaseUploadTracking = releaseUploadTracking;
+
+    // Ensure tracking is cleared on normal completion, error responses, or aborted uploads
+    if (req.res && typeof req.res.once === 'function') {
+      req.res.once('finish', releaseUploadTracking);
+      req.res.once('close', releaseUploadTracking);
+    }
+    if (typeof req.once === 'function') {
+      req.once('aborted', releaseUploadTracking);
+    }
+
     cb(null, uniqueName);
   }
 });

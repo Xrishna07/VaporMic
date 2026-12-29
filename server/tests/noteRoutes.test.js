@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import fs from 'fs';
 import http from 'http';
 import path from 'path';
@@ -5,7 +6,7 @@ import { EventEmitter } from 'events';
 import { fileURLToPath } from 'url';
 import mongoose from 'mongoose';
 import request from 'supertest';
-import { describe, it, expect, vi, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeAll, afterEach } from 'vitest';
 import app, { cleanupOrphanFiles } from '../src/server.js';
 import { parseByteRange } from '../src/controllers/noteController.js';
 import { getUploadsDir, resolveUploadFilePath } from '../src/config/paths.js';
@@ -14,14 +15,57 @@ import {
   getSupportedAudioFormat,
   getContentTypeForNote
 } from '../src/config/audioFormats.js';
+import { NOTE_STATUS, PLAYBACK_LEASE_MS } from '../src/config/noteLifecycle.js';
+import { PLAYBACK_COOKIE_NAME, hashPlaybackToken } from '../src/services/playbackService.js';
 import Note from '../src/models/Note.js';
+
+const claimStreamCookie = async (noteId) => {
+  const res = await request(app).post(`/api/notes/${noteId}/claim`);
+  expect(res.status).toBe(200);
+  const header = Array.isArray(res.headers['set-cookie'])
+    ? res.headers['set-cookie'][0]
+    : res.headers['set-cookie'];
+  return header.split(';')[0];
+};
+
+const makeDirectReservedSession = (rawToken = 'test-stream-session-token') => ({
+  status: NOTE_STATUS.RESERVED,
+  reservedAt: new Date(),
+  playbackLeaseExpiresAt: new Date(Date.now() + PLAYBACK_LEASE_MS),
+  playbackSessionHash: hashPlaybackToken(rawToken),
+  cookiePair: `${PLAYBACK_COOKIE_NAME}=${rawToken}`
+});
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const realUploadsDir = path.resolve(__dirname, '../uploads');
 
-const listRealUploads = () =>
-  fs.readdirSync(realUploadsDir).filter((name) => name !== '.gitkeep');
+const snapshotRealUploads = () =>
+  fs
+    .readdirSync(realUploadsDir, { withFileTypes: true })
+    .filter((entry) => entry.name !== '.gitkeep')
+    .map((entry) => {
+      const fullPath = path.join(realUploadsDir, entry.name);
+      if (entry.isFile() && !entry.isSymbolicLink()) {
+        const content = fs.readFileSync(fullPath);
+        return {
+          name: entry.name,
+          type: 'file',
+          size: content.length,
+          sha256: crypto.createHash('sha256').update(content).digest('hex')
+        };
+      }
+      return {
+        name: entry.name,
+        type: entry.isSymbolicLink() ? 'symlink' : 'other'
+      };
+    })
+    .sort((a, b) => a.name.localeCompare(b.name));
+
+let initialRealUploadsSnapshot = [];
+beforeAll(() => {
+  initialRealUploadsSnapshot = snapshotRealUploads();
+});
 
 const listTempUploads = () =>
   fs.existsSync(process.env.UPLOADS_DIR)
@@ -73,7 +117,7 @@ describe('Backend test infrastructure smoke tests', () => {
     // Verify file landed in the temporary canonical directory, not server/uploads
     const tempFiles = listTempUploads();
     expect(tempFiles).toHaveLength(1);
-    expect(listRealUploads()).toHaveLength(0);
+    expect(snapshotRealUploads()).toEqual(initialRealUploadsSnapshot);
 
     // Verify DB preserves existing "uploads/<filename>" format
     const savedDoc = await Note.findOne({ customId: noteId });
@@ -84,9 +128,11 @@ describe('Backend test infrastructure smoke tests', () => {
     expect(getRes.body.note.id).toBe(noteId);
     expect(getRes.body.note.duration).toBe(5.5);
 
-    // Verify streaming endpoint reads the canonical file
+    // Verify streaming endpoint reads the canonical file for an authorized session
+    const streamCookie = await claimStreamCookie(noteId);
     const streamRes = await request(app)
       .get(`/api/notes/${noteId}/stream`)
+      .set('Cookie', streamCookie)
       .buffer(true)
       .parse((res, cb) => {
         const chunks = [];
@@ -127,13 +173,13 @@ describe('Backend test infrastructure smoke tests', () => {
     expect(res.status).toBe(201);
     expect(await Note.countDocuments()).toBe(1);
     expect(listTempUploads()).toHaveLength(1);
-    expect(listRealUploads()).toHaveLength(0);
+    expect(snapshotRealUploads()).toEqual(initialRealUploadsSnapshot);
   });
 
   it('starts the next test with a clean database and empty temporary uploads directory', async () => {
     expect(await Note.countDocuments()).toBe(0);
     expect(listTempUploads()).toHaveLength(0);
-    expect(listRealUploads()).toHaveLength(0);
+    expect(snapshotRealUploads()).toEqual(initialRealUploadsSnapshot);
   });
 });
 
@@ -180,17 +226,24 @@ describe('Canonical upload path handling and security (Task 1.1)', () => {
   });
 
   it('prevents API routes from accessing files referenced by tampered DB paths', async () => {
+    const session = makeDirectReservedSession('tampered-session-token');
     await Note.create({
       customId: 'tampered01',
       filePath: '../outside.webm',
       contentType: 'audio/webm',
-      duration: 1
+      duration: 1,
+      status: session.status,
+      reservedAt: session.reservedAt,
+      playbackLeaseExpiresAt: session.playbackLeaseExpiresAt,
+      playbackSessionHash: session.playbackSessionHash
     });
 
     const getRes = await request(app).get('/api/notes/tampered01');
     expect(getRes.status).toBe(500);
 
-    const streamRes = await request(app).get('/api/notes/tampered01/stream');
+    const streamRes = await request(app)
+      .get('/api/notes/tampered01/stream')
+      .set('Cookie', session.cookiePair);
     expect(streamRes.status).toBe(500);
 
     const destroyRes = await request(app).post('/api/notes/tampered01/destroy');
@@ -198,7 +251,7 @@ describe('Canonical upload path handling and security (Task 1.1)', () => {
 
     // Record must remain untouched because invalid path threw before deletion
     expect(await Note.countDocuments({ customId: 'tampered01' })).toBe(1);
-    expect(listRealUploads()).toHaveLength(0);
+    expect(snapshotRealUploads()).toEqual(initialRealUploadsSnapshot);
   });
 
   it('cleans up only expired regular files directly inside the canonical uploads directory', async () => {
@@ -226,7 +279,7 @@ describe('Canonical upload path handling and security (Task 1.1)', () => {
     expect(fs.existsSync(recentFile)).toBe(true);
     expect(fs.existsSync(gitkeepFile)).toBe(true);
     expect(fs.existsSync(nestedExpiredFile)).toBe(true);
-    expect(listRealUploads()).toHaveLength(0);
+    expect(snapshotRealUploads()).toEqual(initialRealUploadsSnapshot);
   });
 
   it('never serves /uploads publicly even for direct directory requests', async () => {
@@ -320,7 +373,7 @@ describe('Audio MIME type and extension handling (Task 1.2)', () => {
       const files = listTempUploads();
       expect(files).toHaveLength(1);
       expect(path.extname(files[0])).toBe(expectedExt);
-      expect(listRealUploads()).toHaveLength(0);
+      expect(snapshotRealUploads()).toEqual(initialRealUploadsSnapshot);
 
       const savedDoc = await Note.findOne({ customId: noteId });
       expect(savedDoc.contentType).toBe(expectedMime);
@@ -331,9 +384,11 @@ describe('Audio MIME type and extension handling (Task 1.2)', () => {
       expect(getRes.status).toBe(200);
       expect(getRes.body.note.contentType).toBe(expectedMime);
 
-      // Full stream returns canonical Content-Type
+      // Full stream returns canonical Content-Type for authorized session
+      const streamCookie = await claimStreamCookie(noteId);
       const streamRes = await request(app)
         .get(`/api/notes/${noteId}/stream`)
+        .set('Cookie', streamCookie)
         .buffer(true)
         .parse(binaryParser);
       expect(streamRes.status).toBe(200);
@@ -343,6 +398,7 @@ describe('Audio MIME type and extension handling (Task 1.2)', () => {
       // Range stream (206) returns canonical Content-Type
       const rangeRes = await request(app)
         .get(`/api/notes/${noteId}/stream`)
+        .set('Cookie', streamCookie)
         .set('Range', 'bytes=0-4')
         .buffer(true)
         .parse(binaryParser);
@@ -376,7 +432,7 @@ describe('Audio MIME type and extension handling (Task 1.2)', () => {
       expect(res.body.error).toContain('Unsupported audio format');
       expect(listTempUploads()).toHaveLength(0);
       expect(await Note.countDocuments()).toBe(0);
-      expect(listRealUploads()).toHaveLength(0);
+      expect(snapshotRealUploads()).toEqual(initialRealUploadsSnapshot);
     }
   );
 
@@ -398,8 +454,10 @@ describe('Audio MIME type and extension handling (Task 1.2)', () => {
     expect(getRes.status).toBe(200);
     expect(getRes.body.note.contentType).toBe('audio/ogg');
 
+    const streamCookie = await claimStreamCookie('legacyogg1');
     const streamRes = await request(app)
       .get('/api/notes/legacyogg1/stream')
+      .set('Cookie', streamCookie)
       .buffer(true)
       .parse(binaryParser);
     expect(streamRes.status).toBe(200);
@@ -420,8 +478,10 @@ describe('Audio MIME type and extension handling (Task 1.2)', () => {
       createdAt: new Date()
     });
 
+    const streamCookie = await claimStreamCookie('legacywbm1');
     const streamRes = await request(app)
       .get('/api/notes/legacywbm1/stream')
+      .set('Cookie', streamCookie)
       .buffer(true)
       .parse(binaryParser);
     expect(streamRes.status).toBe(200);
@@ -441,7 +501,10 @@ describe('Audio MIME type and extension handling (Task 1.2)', () => {
       createdAt: new Date()
     });
 
-    const streamRes = await request(app).get('/api/notes/legacyunk1/stream');
+    const streamCookie = await claimStreamCookie('legacyunk1');
+    const streamRes = await request(app)
+      .get('/api/notes/legacyunk1/stream')
+      .set('Cookie', streamCookie);
     expect(streamRes.status).toBe(415);
     expect(streamRes.body.error).toBe('Unsupported audio format');
   });
@@ -513,6 +576,7 @@ describe('Request, stream, and file-operation error handling (Task 1.4)', () => 
 
   it('returns accurate 206 responses and headers for closed, open-ended, suffix, and clamped ranges', async () => {
     await seedNote('rangeok001', '0123456789abcdefghij');
+    const streamCookie = await claimStreamCookie('rangeok001');
 
     const cases = [
       { header: 'bytes=0-4', contentRange: 'bytes 0-4/20', body: '01234', length: '5' },
@@ -524,6 +588,7 @@ describe('Request, stream, and file-operation error handling (Task 1.4)', () => 
     for (const c of cases) {
       const res = await request(app)
         .get('/api/notes/rangeok001/stream')
+        .set('Cookie', streamCookie)
         .set('Range', c.header)
         .buffer(true)
         .parse(binaryParser);
@@ -533,12 +598,14 @@ describe('Request, stream, and file-operation error handling (Task 1.4)', () => 
       expect(res.headers['content-length']).toBe(c.length);
       expect(res.headers['accept-ranges']).toBe('bytes');
       expect(res.headers['content-type']).toBe('audio/webm');
+      expect(res.headers['cache-control']).toBe('private, no-store');
       expect(res.body.toString()).toBe(c.body);
     }
   });
 
   it('returns 416 with Content-Range for malformed, unsatisfiable, and zero-byte ranges', async () => {
     await seedNote('rangebad01', '0123456789');
+    const badStreamCookie = await claimStreamCookie('rangebad01');
 
     for (const badRange of [
       'bytes=9999-',
@@ -553,6 +620,7 @@ describe('Request, stream, and file-operation error handling (Task 1.4)', () => 
     ]) {
       const res = await request(app)
         .get('/api/notes/rangebad01/stream')
+        .set('Cookie', badStreamCookie)
         .set('Range', badRange);
 
       expect(res.status).toBe(416);
@@ -562,8 +630,10 @@ describe('Request, stream, and file-operation error handling (Task 1.4)', () => 
     }
 
     await seedNote('rangezero1', '');
+    const zeroStreamCookie = await claimStreamCookie('rangezero1');
     const zeroRes = await request(app)
       .get('/api/notes/rangezero1/stream')
+      .set('Cookie', zeroStreamCookie)
       .set('Range', 'bytes=0-0');
     expect(zeroRes.status).toBe(416);
     expect(zeroRes.headers['content-range']).toBe('bytes */0');
@@ -582,20 +652,28 @@ describe('Request, stream, and file-operation error handling (Task 1.4)', () => 
     expect(getRes.status).toBe(404);
     expect(await Note.countDocuments({ customId: 'missing001' })).toBe(0);
 
+    const session = makeDirectReservedSession('missing-stream-token');
     await Note.create({
       customId: 'missing002',
       filePath: path.join('uploads', 'missing-file-2.webm'),
       contentType: 'audio/webm',
-      duration: 2
+      duration: 2,
+      status: session.status,
+      reservedAt: session.reservedAt,
+      playbackLeaseExpiresAt: session.playbackLeaseExpiresAt,
+      playbackSessionHash: session.playbackSessionHash
     });
 
-    const streamRes = await request(app).get('/api/notes/missing002/stream');
+    const streamRes = await request(app)
+      .get('/api/notes/missing002/stream')
+      .set('Cookie', session.cookiePair);
     expect(streamRes.status).toBe(404);
     expect(await Note.countDocuments({ customId: 'missing002' })).toBe(0);
   });
 
   it('returns clean 404/500 JSON when stream emits an error before opening', async () => {
     await seedNote('streamerr1', 'hello-world');
+    const streamCookie = await claimStreamCookie('streamerr1');
 
     const makeFailingStream = (code) => {
       const fake = new EventEmitter();
@@ -610,18 +688,23 @@ describe('Request, stream, and file-operation error handling (Task 1.4)', () => 
     };
 
     vi.spyOn(fs, 'createReadStream').mockImplementationOnce(() => makeFailingStream('ENOENT'));
-    const enoentRes = await request(app).get('/api/notes/streamerr1/stream');
+    const enoentRes = await request(app)
+      .get('/api/notes/streamerr1/stream')
+      .set('Cookie', streamCookie);
     expect(enoentRes.status).toBe(404);
     expect(enoentRes.body).toEqual({ error: 'Message expired or destroyed' });
 
     vi.spyOn(fs, 'createReadStream').mockImplementationOnce(() => makeFailingStream('EACCES'));
-    const eaccesRes = await request(app).get('/api/notes/streamerr1/stream');
+    const eaccesRes = await request(app)
+      .get('/api/notes/streamerr1/stream')
+      .set('Cookie', streamCookie);
     expect(eaccesRes.status).toBe(500);
     expect(eaccesRes.body).toEqual({ error: 'Failed to stream audio' });
   });
 
   it('destroys response safely without crashing when stream errors after headers are sent', async () => {
     await seedNote('streammid1', '0123456789abcdefghij');
+    const streamCookie = await claimStreamCookie('streammid1');
 
     const fake = new EventEmitter();
     fake.destroy = vi.fn();
@@ -646,7 +729,10 @@ describe('Request, stream, and file-operation error handling (Task 1.4)', () => 
     try {
       const { port } = server.address();
       const outcome = await new Promise((resolve) => {
-        const req = http.get(`http://127.0.0.1:${port}/api/notes/streammid1/stream`, (res) => {
+        const req = http.get(
+          `http://127.0.0.1:${port}/api/notes/streammid1/stream`,
+          { headers: { Cookie: streamCookie } },
+          (res) => {
           const status = res.statusCode;
           res.on('error', (err) => resolve({ status, aborted: true, message: err.message }));
           res.on('aborted', () => resolve({ status, aborted: true }));
@@ -666,6 +752,7 @@ describe('Request, stream, and file-operation error handling (Task 1.4)', () => 
 
   it('destroys unfinished stream on early client disconnect', async () => {
     await seedNote('streamdsc1', '0123456789abcdefghij');
+    const streamCookie = await claimStreamCookie('streamdsc1');
 
     let streamDestroyed = false;
     const fake = new EventEmitter();
@@ -689,7 +776,10 @@ describe('Request, stream, and file-operation error handling (Task 1.4)', () => 
     try {
       const { port } = server.address();
       await new Promise((resolve) => {
-        const req = http.get(`http://127.0.0.1:${port}/api/notes/streamdsc1/stream`, (res) => {
+        const req = http.get(
+          `http://127.0.0.1:${port}/api/notes/streamdsc1/stream`,
+          { headers: { Cookie: streamCookie } },
+          (res) => {
           res.once('data', () => {
             req.destroy();
             setTimeout(resolve, 50);
@@ -812,7 +902,7 @@ describe('Request, stream, and file-operation error handling (Task 1.4)', () => 
   it('retains DB metadata on EACCES deletion failure and succeeds on retry', async () => {
     const { absPath } = await seedNote('delerr0001', 'keep-me-until-deleted');
 
-    const unlinkSpy = vi.spyOn(fs, 'unlinkSync').mockImplementationOnce(() => {
+    const unlinkSpy = vi.spyOn(fs.promises, 'unlink').mockImplementationOnce(async () => {
       const err = new Error('Permission denied');
       err.code = 'EACCES';
       throw err;
@@ -837,7 +927,7 @@ describe('Request, stream, and file-operation error handling (Task 1.4)', () => 
   it('treats ENOENT during destroyNote unlink as already deleted', async () => {
     await seedNote('delenoent1', 'vanishing-file');
 
-    vi.spyOn(fs, 'unlinkSync').mockImplementationOnce(() => {
+    vi.spyOn(fs.promises, 'unlink').mockImplementationOnce(async () => {
       const err = new Error('File already gone');
       err.code = 'ENOENT';
       throw err;

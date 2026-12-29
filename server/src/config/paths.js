@@ -11,6 +11,48 @@ export const getUploadsDir = () =>
     ? path.resolve(process.env.UPLOADS_DIR)
     : DEFAULT_UPLOADS_DIR;
 
+export const normalizeUploadFileName = (
+  fileName,
+  caseInsensitive = process.platform === 'win32'
+) => (caseInsensitive ? fileName.toLowerCase() : fileName);
+
+// Lightweight in-process tracker for files currently being uploaded or saved to MongoDB.
+// Protects active single-instance uploads from concurrent orphan recovery; the 1-hour
+// grace period remains the fallback across restarts or multiple instances.
+const activeUploads = new Map();
+
+export const trackActiveUpload = (fileName) => {
+  if (typeof fileName !== 'string' || fileName.length === 0) {
+    return;
+  }
+  const key = normalizeUploadFileName(fileName);
+  activeUploads.set(key, (activeUploads.get(key) || 0) + 1);
+};
+
+export const untrackActiveUpload = (fileName) => {
+  if (typeof fileName !== 'string' || fileName.length === 0) {
+    return;
+  }
+  const key = normalizeUploadFileName(fileName);
+  const current = activeUploads.get(key);
+  if (!current) return;
+  if (current <= 1) {
+    activeUploads.delete(key);
+  } else {
+    activeUploads.set(key, current - 1);
+  }
+};
+
+export const isActiveUpload = (
+  fileName,
+  caseInsensitive = process.platform === 'win32'
+) => {
+  if (typeof fileName !== 'string' || fileName.length === 0) {
+    return false;
+  }
+  return activeUploads.has(normalizeUploadFileName(fileName, caseInsensitive));
+};
+
 const normalizeForCompare = (value) =>
   process.platform === 'win32' ? value.toLowerCase() : value;
 

@@ -387,11 +387,11 @@ single-use playback.
 `server/src/controllers/noteController.js` -
 `server/src/routes/noteRoutes.js`
 
-**Work:** - \[ \] Define explicit lifecycle states, such as `Available`,
-`Reserved`, `Consumed`, `Destroyed`, and `Expired`. - \[ \] Define valid
-state transitions. - \[ \] Define how a playback session is reserved and
-how long its lease lasts. - \[ \] Define what happens when playback is
-interrupted. - \[ \] Define how the same playback session can
+**Work:** - \[x\] Define explicit lifecycle states, such as `Available`,
+`Reserved`, `Consumed`, `Destroyed`, and `Expired`. - \[x\] Define valid
+state transitions. - \[x\] Define how a playback session is reserved and
+how long its lease lasts. - \[x\] Define what happens when playback is
+interrupted. - \[x\] Define how the same playback session can
 resume/seek without allowing a different session to claim the note.
 
 **Recommended policy:** Keep a note reserved for the same playback
@@ -399,9 +399,21 @@ session only, with a bounded resume window. Do not silently make a
 partially accessed note available to a different recipient if the strict
 one-time guarantee matters.
 
-**Testing/verification:** - \[ \] Add tests for permitted and forbidden
-lifecycle transitions. - \[ \] Verify that the selected interruption
-policy is unambiguous. - \[ \] Verify that expired/consumed/destroyed
+**Confirmed Task 2.1 policy:**
+- **First Listener Wins:** Opening/previewing does not claim playback;
+  only an explicit Play action (implemented in Task `2.2`) claims a note.
+- **Inactivity lease:** 5 minutes (`PLAYBACK_LEASE_MS = 300000`),
+  renewed on valid owning-session activity, hard-capped at `expiresAt`,
+  never released back to `AVAILABLE`.
+- **Expiry:** 24 hours (`NOTE_TTL_MS = 86400000`) via explicit
+  `expiresAt`; legacy `createdAt` TTL index remains until Task `2.5`.
+- **Future multi-user extensibility:** Session ownership checks live in
+  `server/src/config/noteLifecycle.js` so multi-listener support can be
+  added later without changing core lifecycle states.
+
+**Testing/verification:** - \[x\] Add tests for permitted and forbidden
+lifecycle transitions. - \[x\] Verify that the selected interruption
+policy is unambiguous. - \[x\] Verify that expired/consumed/destroyed
 notes cannot return to the available state.
 
 **Dependencies:** Phase 1 completion.
@@ -416,17 +428,20 @@ claim a note.
 **Files to modify:** - `server/src/controllers/noteController.js` -
 `server/src/routes/noteRoutes.js` - `server/src/models/Note.js`
 
-**Work:** - \[ \] Implement an atomic database operation to claim an
-available note. - \[ \] Issue a playback-session credential for the
-successful claim. - \[ \] Bind subsequent streaming requests to that
-session. - \[ \] Reject independent claims after a note has been
-reserved. - \[ \] Keep the session lease and lifecycle state consistent.
+**Work:** - \[x\] Implement an atomic database operation to claim an
+available note. - \[x\] Issue a playback-session credential for the
+successful claim. - \[x\] Bind subsequent streaming requests to that
+session. *(Completed in Task `2.3` via `verifyPlaybackSession()` +
+`renewActivePlaybackLease()`.)* - \[x\] Reject independent claims after
+a note has been reserved. - \[x\] Keep the session lease and lifecycle
+state consistent.
 
-**Testing/verification:** - \[ \] Run simultaneous claim requests and
-verify only one independent session succeeds. - \[ \] Verify a different
-session is rejected after a successful claim. - \[ \] Verify the owning
-session can continue making authorized requests. - \[ \] Verify database
-state remains consistent under concurrent claims.
+**Testing/verification:** - \[x\] Run simultaneous claim requests and
+verify only one independent session succeeds. - \[x\] Verify a different
+session is rejected after a successful claim. - \[x\] Verify the owning
+session can continue making authorized requests. *(Verified via owner
+lease-renewal repeat claim; streaming enforcement tested in Task `2.3`.)*
+- \[x\] Verify database state remains consistent under concurrent claims.
 
 **Dependencies:** Task 2.1.
 
@@ -438,16 +453,30 @@ preventing unrelated sessions from accessing the audio.
 **Files to modify:** - `server/src/controllers/noteController.js` -
 `server/src/routes/noteRoutes.js` - `client/src/pages/Listen.jsx`
 
-**Work:** - \[ \] Require a valid playback-session credential for
-streaming. - \[ \] Permit valid Range requests from the same session. -
-\[ \] Reject streaming requests from other sessions. - \[ \] Update the
-recipient page to retain and send its session credential. - \[ \] Handle
+**Work:** - \[x\] Require a valid playback-session credential for
+streaming. - \[x\] Permit valid Range requests from the same session. -
+\[x\] Reject streaming requests from other sessions. - \[x\] Update the
+recipient page to retain and send its session credential. - \[x\] Handle
 expired or invalid playback sessions in the UI.
 
-**Testing/verification:** - \[ \] Valid claimed session can stream. - \[
-\] Same session can issue multiple Range requests for seeking. - \[ \]
-Different session cannot stream. - \[ \] Invalid/expired credentials are
-rejected. - \[ \] Seeking and playback still work in the browser.
+**Testing/verification:** - \[x\] Valid claimed session can stream. - \[x\]
+Same session can issue multiple Range requests for seeking. - \[x\]
+Different session cannot stream. - \[x\] Invalid/expired credentials are
+rejected. - \[x\] Seeking and playback still work in the browser.
+
+**Manual browser verification notes:**
+- Verified manually: metadata loads without claiming playback; explicit
+  Play triggers a successful claim (`200`); authorized audio streaming
+  succeeds (`206`); `HttpOnly` playback cookie is transmitted and
+  refreshed with a 5-minute expiry; `Cache-Control: private, no-store`
+  is present; original listener can pause, resume, and seek backwards;
+  a second listener in Chrome Incognito is denied while the original
+  session remains active.
+- Not independently verified manually: manual lease-expiry behavior and
+  multiple seek-generated Range requests (covered by automated backend
+  tests).
+- **Deferred UI improvement:** Replace misleading `"Message burned"`
+  wording with a generic unavailable message where appropriate.
 
 **Dependencies:** Task 2.2.
 
@@ -461,20 +490,100 @@ safe file/database ordering.
 **Files to modify:** - `server/src/controllers/noteController.js` -
 `server/src/routes/noteRoutes.js` - `client/src/pages/Listen.jsx`
 
-**Work:** - \[ \] Centralize lifecycle completion/destruction
-behavior. - \[ \] Treat the browser's `ended` event as a completion
-signal, not as the sole security control. - \[ \] Make repeated
-destruction/completion requests safe and idempotent. - \[ \] Ensure file
-deletion failures can be retried/recovered. - \[ \] Ensure the database
+**Work:** - \[x\] Centralize lifecycle completion/destruction
+behavior. - \[x\] Treat the browser's `ended` event as a completion
+signal, not as the sole security control. - \[x\] Make repeated
+destruction/completion requests safe and idempotent. - \[x\] Ensure file
+deletion failures can be retried/recovered. - \[x\] Ensure the database
 state and physical file state cannot silently diverge.
 
-**Testing/verification:** - \[ \] Test normal completion. - \[ \] Test
-repeated completion/destruction requests. - \[ \] Test missing files and
-file deletion failures. - \[ \] Verify that a destroyed note cannot be
-streamed. - \[ \] Verify that recovery is possible after a failed
+**Testing/verification:** - \[x\] Test normal completion. - \[x\] Test
+repeated completion/destruction requests. - \[x\] Test missing files and
+file deletion failures. - \[x\] Verify that a destroyed note cannot be
+streamed. - \[x\] Verify that recovery is possible after a failed
 deletion.
 
+**Task 2.4 notes:**
+- Automated backend tests pass (`96/96` across `6` test files).
+- **Manual browser verification results:**
+  - `Burn Note Now` is hidden before claiming and visible after claiming.
+  - Natural playback completion returns claim `200` and complete `200`.
+  - No recipient `destroy` request is made.
+  - Successful completion clears the playback cookie using `Max-Age=0`.
+  - Refreshing a consumed note shows `Message Burned or Expired`.
+  - Manual `Burn Note Now` returns complete `200`.
+  - Simulated offline completion displays `Cleanup Pending` and `Retry Cleanup`.
+  - A delayed retry returned `404`, consistent with lease expiry, although
+    the exact cause was not independently confirmed.
+  - Retrying within the active lease successfully returned complete `200`.
+  - Rapid double-click behavior was not independently tested manually.
+- `POST /api/notes/:id/destroy` remains unauthenticated until Phase 3
+  Tasks `3.1`–`3.2` add sender capability authorization.
+- Already-buffered audio or an existing in-flight stream cannot be
+  remotely revoked once sent to the client.
+- **Identified edge case (to decide before/alongside Task 2.5):**
+  Because there is no max recording-duration limit yet (Task `3.4`) and
+  browsers can buffer entire >5-minute recordings in one stream request,
+  the 5-minute `playbackLeaseExpiresAt` and cookie `Max-Age` can expire
+  mid-playback, causing `POST /complete` to return `404`.
+
 **Dependencies:** Tasks 2.1, 2.2, and 2.3.
+
+#### Task 2.4b --- Add authenticated playback heartbeat for long recordings
+
+**Purpose:** Keep the 5-minute playback lease and `HttpOnly` cookie alive
+during long (>5-minute) buffered recordings where no additional `/stream`
+requests occur.
+
+**Files to create:** - `server/tests/playbackHeartbeat.test.js`
+
+**Files to modify:** - `server/src/controllers/noteController.js` -
+`server/src/routes/noteRoutes.js` - `client/src/pages/Listen.jsx`
+
+**Work:** - \[x\] Add `POST /api/notes/:id/heartbeat` reusing existing
+session verification and atomic `renewActivePlaybackLease()`. - \[x\]
+Renew lease to `min(now + 5 minutes, expiresAt)` and refresh the
+existing `HttpOnly` cookie without rotating the token. - \[x\] Return
+generic `404` for unauthorized, unavailable, terminal, or expired notes.
+- \[x\] Send credentialed heartbeats every 60 seconds while actively
+playing (including temporary buffering) and immediately on resume. -
+\[x\] Stop heartbeat on pause, completion, terminal errors, and unmount;
+guard against duplicate timers, overlapping requests, and stale
+responses.
+
+**Testing/verification:** - \[x\] Valid owner renewal and cookie refresh
+without token rotation. - \[x\] Missing, wrong, and cross-note cookies
+rejected (`404`). - \[x\] Expired leases, terminal states, unclaimed
+notes, and hard expiry rejected (`404`). - \[x\] 24-hour renewal cap
+enforced. - \[x\] Malformed IDs (`400`) and DB unavailability (`503`). -
+\[x\] Heartbeat and completion concurrency never reopen a consumed note.
+- \[x\] Manual heartbeat, pause, resume, and completion checks.
+  *(Continuous playback beyond 5 minutes and background-tab timer
+  behavior were not independently verified manually.)*
+
+**Limitations & notes:**
+- **Manual browser verification results:** Heartbeat, pause, resume, and
+  completion checks passed manually. Continuous playback beyond 5 minutes
+  and background-tab timer behavior were **not** manually verified.
+- An authorized owning client can simulate playback activity with
+  heartbeats to keep its `RESERVED` lease alive up to the 24-hour hard
+  `expiresAt` (never beyond 24h, never enabling another listener).
+- Browser background-tab timer throttling can delay 60-second heartbeat
+  intervals (the 5-minute window provides multiple retry opportunities).
+- Include `POST /api/notes/:id/heartbeat` in planned **Task 3.3** rate
+  limiting.
+- Complete backend test suite (`npm test`) passed **`102/102`** across
+  `7` test files after removing leftover manual-test note `EUkDmOs6Fw`
+  (`server/uploads/note-1798548576587-qb-upW.webm`).
+- **Test-isolation limitation (for later review):** `noteRoutes.test.js`
+  currently asserts `server/uploads/` is completely empty
+  (`toHaveLength(0)`), so legitimate development recordings in
+  `server/uploads/` can cause unrelated backend tests to fail. Comparing
+  against a pre-test directory snapshot is a cleaner future improvement.
+- No frontend jsdom/RTL runner is installed; frontend timer cleanup and
+  pause/resume were checked via code review, `oxlint`, and `vite build`.
+
+**Dependencies:** Tasks 2.3 and 2.4.
 
 #### Task 2.5 --- Implement reliable 24-hour expiry
 
@@ -486,19 +595,51 @@ reliably.
 **Files to modify:** - `server/src/models/Note.js` -
 `server/src/server.js` - Related lifecycle/controller code as needed.
 
-**Work:** - \[ \] Use an explicit `expiresAt` field and index. - \[ \]
+**Work:** - \[x\] Use an explicit `expiresAt` field and index. - \[x\]
 Implement an application-managed expiry worker that deletes the audio
-file and then handles the database record safely. - \[ \] Add retry
-behavior for file deletion failures. - \[ \] Do not rely exclusively on
-MongoDB TTL for physical-file cleanup. - \[ \] Remove or migrate the
+file and then handles the database record safely. - \[x\] Add retry
+behavior for file deletion failures. - \[x\] Do not rely exclusively on
+MongoDB TTL for physical-file cleanup. - \[x\] Remove or migrate the
 existing TTL index carefully so it cannot delete metadata before file
 cleanup has been handled.
 
-**Testing/verification:** - \[ \] Use short test expiry intervals to
-verify expiration. - \[ \] Verify expired notes cannot be played. - \[
-\] Verify both the file and database record are removed. - \[ \]
-Simulate deletion failure and verify retry/recovery. - \[ \] Restart the
+**Testing/verification:** - \[x\] Use short test expiry intervals to
+verify expiration. - \[x\] Verify expired notes cannot be played. - \[x\]
+Verify both the file and database record are removed. - \[x\]
+Simulate deletion failure and verify retry/recovery. - \[x\] Restart the
 server and verify overdue expiry work is recovered.
+
+**Task 2.5 notes:**
+- Implemented `server/src/services/expiryService.js` (60-second sweep
+  interval, bounded batch size `50`, overlap guard via
+  `activeSweepPromise`, per-note error isolation, immediate startup sweep,
+  graceful timer stop + in-flight sweep drain before `disconnectDB()`).
+- Abandoned `RESERVED` sessions (expired `playbackLeaseExpiresAt`) and
+  hard-expired `AVAILABLE`/`RESERVED`/legacy notes transition atomically
+  to `EXPIRED` before physical deletion. Failed cleanups retain terminal
+  status + `cleanupPending: true` and update `cleanupLastAttemptAt` so
+  persistently failing records cannot starve other eligible notes.
+- Removed `expires: 86400` from `Note.createdAt` (kept as normal non-TTL
+  `index: true`), added `cleanupLastAttemptAt` and supporting compound
+  indexes, disabled `autoIndex` inside `connectDB()` to prevent
+  `IndexOptionsConflict` races, and implemented idempotent
+  `migrateLegacyCreatedAtTtlIndex()` (no `syncIndexes()`, fails startup
+  on unexpected migration errors).
+- Complete automated backend suite passed **`117/117`** across `8` test
+  files (`15` new tests in `server/tests/noteExpiry.test.js`, including
+  deterministic heartbeat-vs-expiry and complete-vs-expiry races, fresh
+  DB startup, TTL migration preserving docs/unrelated indexes, repeated
+  idempotent migration, and startup abort on migration failure).
+- **Live dev DB migration note:** Because the user's `nodemon` dev
+  server was running during file edits, its automatic restart executed
+  `migrateLegacyCreatedAtTtlIndex()` against `vapormic.notes`
+  (confirmed `createdAt_1` now has no `expireAfterSeconds`, both new
+  compound indexes exist, `devCount: 0`, and `/api/health` returns
+  `200`). All Vitest runs remained strictly isolated to `vapormic_test`.
+- **Known limitation left for Task 2.6:** `cleanupOrphanFiles()` in
+  `server/src/server.js` was intentionally not rewritten in Task 2.5. It
+  still deletes files in `server/uploads/` purely by age
+  (`mtimeMs > 24h`) without consulting MongoDB state.
 
 **Dependencies:** Tasks 1.1, 1.3, 2.1, and 2.4.
 
@@ -510,22 +651,57 @@ without deleting active uploads.
 **Files to modify:** - `server/src/services/expiryService.js` -
 `server/src/server.js`
 
-**Work:** - \[ \] Scan the canonical upload directory for files not
-referenced by valid note records. - \[ \] Apply a grace period to avoid
-deleting files belonging to in-progress uploads. - \[ \] Integrate
+**Work:** - \[x\] Scan the canonical upload directory for files not
+referenced by valid note records. - \[x\] Apply a grace period to avoid
+deleting files belonging to in-progress uploads. - \[x\] Integrate
 recovery into a safe scheduled/background process.
 
-**Testing/verification:** - \[ \] An old orphan file is identified and
-removed. - \[ \] A valid note's file is preserved. - \[ \] A
-recent/in-progress upload is preserved. - \[ \] Recovery remains safe
+**Testing/verification:** - \[x\] An old orphan file is identified and
+removed. - \[x\] A valid note's file is preserved. - \[x\] A
+recent/in-progress upload is preserved. - \[x\] Recovery remains safe
 across server restarts.
+
+**Task 2.6 notes:**
+- Replaced the age-only `cleanupOrphanFiles()` body with database-aware
+  `runOrphanRecovery()` in `server/src/services/expiryService.js`
+  (re-exported as `cleanupOrphanFiles()` from `server/src/server.js`
+  for compatibility).
+- Uses a 1-hour grace period (`DEFAULT_ORPHAN_GRACE_PERIOD_MS`) and
+  1-hour sweep interval (`DEFAULT_ORPHAN_INTERVAL_MS`), with an
+  immediate startup sweep, overlap guard (`activeOrphanPromise`), and
+  shutdown drain before `disconnectDB()`.
+- Preserves every file referenced by any DB record (all lifecycle
+  statuses including `cleanupPending: true`), `.gitkeep`, directories,
+  symlinks, and files within the grace period. Aborts deletions if
+  MongoDB is unavailable, the reference query fails, or a malformed DB
+  path yields no extractable basename. Uses consistent platform-specific
+  filename normalization across both the initial snapshot and the
+  targeted pre-unlink DB recheck (covering legacy `note.webm`,
+  `uploads/note.webm`, and `uploads\\note.webm` formats, plus Windows
+  case-insensitive matching).
+- Added lightweight in-process active-upload tracking in
+  `server/src/config/paths.js` (integrated in `upload.js` and
+  `noteController.js` with idempotent cleanup on success, error, and
+  aborted requests). **Residual limitation:** in-process tracking only
+  covers a single Node.js instance; across restarts or multiple
+  instances, the 1-hour grace period and targeted DB recheck serve as
+  fallback protection (a stalled upload idle past the grace period
+  without DB persistence could theoretically still be removed).
+- Fixed the `noteRoutes.test.js` test-isolation weakness by comparing
+  `server/uploads/` against a `beforeAll` snapshot containing filename,
+  type, size, and SHA-256 hash instead of assuming the directory is
+  empty.
+- Complete automated backend suite passed **`132/132`** across `9` test
+  files (`15` new tests in `server/tests/orphanRecovery.test.js`);
+  frontend lint (`0` errors, `8` existing warnings) and production build
+  passed.
 
 **Dependencies:** Tasks 1.1, 2.4, and 2.5.
 
-**Phase 2 exit criteria:** - \[ \] Playback claims are atomic. - \[ \]
-Only the owning playback session can stream or seek. - \[ \]
-Completion/destruction is backend-controlled and recoverable. - \[ \]
-Expiry removes both metadata and physical audio files. - \[ \] Orphan
+**Phase 2 exit criteria:** - \[x\] Playback claims are atomic. - \[x\]
+Only the owning playback session can stream or seek. - \[x\]
+Completion/destruction is backend-controlled and recoverable. - \[x\]
+Expiry removes both metadata and physical audio files. - \[x\] Orphan
 recovery is safe.
 
 ### Phase 3 --- Anonymous security and authorization
@@ -578,8 +754,8 @@ Repeated destruction requests are handled safely.
 
 #### Task 3.3 --- Add rate limiting
 
-**Purpose:** Reduce abuse of upload, lookup, claim, stream, and
-destruction endpoints.
+**Purpose:** Reduce abuse of upload, lookup, claim, stream, heartbeat,
+and destruction endpoints.
 
 **Files to create:** - `server/src/middleware/rateLimit.js`
 
@@ -588,9 +764,10 @@ destruction endpoints.
 
 **Work:** - \[ \] Add rate limits to upload and note-creation
 requests. - \[ \] Add appropriate limits to metadata lookup and
-playback-claim requests. - \[ \] Protect streaming and destruction
-endpoints without breaking legitimate Range requests. - \[ \] Configure
-limits through a maintainable policy.
+playback-claim requests. - \[ \] Protect streaming, heartbeat
+(`POST /api/notes/:id/heartbeat`), and destruction endpoints without
+breaking legitimate Range requests. - \[ \] Configure limits through a
+maintainable policy.
 
 **Testing/verification:** - \[ \] Repeated abusive requests are
 limited. - \[ \] Normal note creation and playback remain functional. -
@@ -1075,8 +1252,11 @@ Phase 2 implementation.
 
 ### 8.1 Interrupted playback policy
 
--   [ ] **Same session (recommended):** Keep the note reserved for the
-    same playback session only, with a bounded resume window.
+-   [x] **Same session (recommended):** Keep the note reserved for the
+    same playback session only, with a bounded resume window. *(Confirmed:
+    First Listener Wins, 5-minute inactivity lease renewed by owning
+    session activity, hard-capped at `expiresAt`, never returned to
+    `AVAILABLE`.)*
 -   [ ] **Destroy:** Destroy immediately when playback is interrupted.
 -   [ ] **Release:** Make the note available to another recipient after
     a timeout.
@@ -1088,15 +1268,18 @@ strict one-time guarantee.
 
 ### 8.2 Expiry duration
 
--   [ ] **24 hours (recommended):** Retain the current intended expiry
-    duration.
+-   [x] **24 hours (recommended):** Retain the current intended expiry
+    duration. *(Confirmed: explicit `expiresAt = createdAt + 24h`; raw
+    MongoDB TTL migration deferred to Task `2.5`.)*
 -   [ ] **12 hours.**
 -   [ ] **Custom duration:** Define the duration before implementation.
 
 ### 8.3 End-to-end encryption scope
 
--   [ ] **Later (recommended):** Complete lifecycle and security
+-   [x] **Later (recommended):** Complete lifecycle and security
     foundations first; evaluate E2EE as a later, separate design phase.
+    *(Confirmed: deferred; unsupported security claims to be corrected
+    in planned later tasks.)*
 -   [ ] **Required for launch:** Treat E2EE as a launch requirement and
     design it before finalizing storage/streaming behavior.
 -   [ ] **Remove the claim:** Do not plan E2EE now and remove
@@ -1155,13 +1338,14 @@ after its exit criteria are met.
     -   [x] 1.3 Make database readiness a startup requirement
     -   [x] 1.4 Harden request, stream, and file-operation error
         handling
--   [ ] **Phase 2 --- Backend lifecycle**
-    -   [ ] 2.1 Define lifecycle and interruption policy
-    -   [ ] 2.2 Implement atomic playback claim
-    -   [ ] 2.3 Secure streaming for the claimed session
-    -   [ ] 2.4 Make completion/destruction backend-controlled
-    -   [ ] 2.5 Implement reliable 24-hour expiry
-    -   [ ] 2.6 Add orphan-file recovery
+-   [x] **Phase 2 --- Backend lifecycle**
+    -   [x] 2.1 Define lifecycle and interruption policy
+    -   [x] 2.2 Implement atomic playback claim
+    -   [x] 2.3 Secure streaming for the claimed session
+    -   [x] 2.4 Make completion/destruction backend-controlled
+    -   [x] 2.4b Add authenticated playback heartbeat
+    -   [x] 2.5 Implement reliable 24-hour expiry
+    -   [x] 2.6 Add orphan-file recovery
 -   [ ] **Phase 3 --- Anonymous security and authorization**
     -   [ ] 3.1 Add separate recipient and sender capabilities
     -   [ ] 3.2 Secure sender-initiated destruction

@@ -8,6 +8,26 @@ import {
   getContentTypeForNote,
   SUPPORTED_CONTENT_TYPES
 } from '../config/audioFormats.js';
+import {
+  NOTE_STATUS,
+  computeNoteExpiresAt,
+  getEffectiveNoteStatus,
+  getEffectiveExpiresAt,
+  isNoteUnavailable
+} from '../config/noteLifecycle.js';
+import {
+  isValidNoteId,
+  extractPlaybackToken,
+  buildPlaybackCookie,
+  buildClearPlaybackCookie,
+  verifyPlaybackSession,
+  renewActivePlaybackLease,
+  claimNoteForPlayback
+} from '../services/playbackService.js';
+import {
+  completePlaybackNote,
+  destroyNoteById
+} from '../services/noteLifecycleService.js';
 
 const safeCleanupUploadedFile = (filePath) => {
   if (!filePath) return;
@@ -162,13 +182,18 @@ export const createNote = async (req, res) => {
     const rawDuration = Number(req.body.duration);
     const duration = Number.isFinite(rawDuration) && rawDuration >= 0 ? rawDuration : 0;
 
+    const createdAt = new Date();
+    const expiresAt = computeNoteExpiresAt(createdAt);
+
     const newNote = new Note({
       customId,
       filePath: relativeFilePath,
       contentType: format.contentType,
       duration,
+      status: NOTE_STATUS.AVAILABLE,
       isListened: false,
-      createdAt: new Date()
+      createdAt,
+      expiresAt
     });
 
     await newNote.save();
@@ -185,6 +210,70 @@ export const createNote = async (req, res) => {
       safeCleanupUploadedFile(req.file.path);
     }
     return res.status(500).json({ error: 'Server error while creating voice note' });
+  } finally {
+    if (req.file && typeof req.file.releaseUploadTracking === 'function') {
+      req.file.releaseUploadTracking();
+    }
+  }
+};
+
+/**
+ * @route   POST /api/notes/:id/claim
+ * @desc    Atomically claim an AVAILABLE note for playback (First Listener Wins),
+ *          or allow the original owning session to renew an active lease.
+ */
+export const claimNote = async (req, res) => {
+  try {
+    const { id } = req.params;
+    if (!isValidNoteId(id)) {
+      return res.status(400).json({ error: 'Invalid note ID' });
+    }
+
+    const existingToken = extractPlaybackToken(req);
+    const now = new Date();
+    const result = await claimNoteForPlayback({
+      noteId: id,
+      existingToken,
+      now
+    });
+
+    if (!result.claimed) {
+      return res.status(404).json({ error: 'Message expired or destroyed' });
+    }
+
+    const { note, token } = result;
+    const absolutePath = resolveUploadFilePath(note.filePath);
+
+    if (!fs.existsSync(absolutePath)) {
+      // Do not issue playback credentials for a note whose audio file is missing
+      await Note.deleteOne({ customId: id });
+      return res.status(404).json({ error: 'Message expired or destroyed' });
+    }
+
+    res.setHeader(
+      'Set-Cookie',
+      buildPlaybackCookie({
+        noteId: note.customId,
+        token,
+        leaseExpiresAt: note.playbackLeaseExpiresAt,
+        now
+      })
+    );
+
+    return res.status(200).json({
+      success: true,
+      note: {
+        id: note.customId,
+        duration: note.duration,
+        contentType: getContentTypeForNote(note),
+        status: getEffectiveNoteStatus(note),
+        expiresAt: getEffectiveExpiresAt(note),
+        playbackLeaseExpiresAt: note.playbackLeaseExpiresAt
+      }
+    });
+  } catch (error) {
+    console.error('[Claim] Error claiming note:', error);
+    return res.status(500).json({ error: 'Server error while claiming note' });
   }
 };
 
@@ -197,7 +286,7 @@ export const getNote = async (req, res) => {
     const { id } = req.params;
     const note = await Note.findOne({ customId: id });
 
-    if (!note || note.isListened === true) {
+    if (!note || isNoteUnavailable(note)) {
       return res.status(404).json({ error: 'Message expired or destroyed' });
     }
 
@@ -215,7 +304,9 @@ export const getNote = async (req, res) => {
         id: note.customId,
         duration: note.duration,
         contentType: getContentTypeForNote(note),
+        status: getEffectiveNoteStatus(note),
         createdAt: note.createdAt,
+        expiresAt: getEffectiveExpiresAt(note),
         isListened: note.isListened
       }
     });
@@ -227,28 +318,58 @@ export const getNote = async (req, res) => {
 
 /**
  * @route   GET /api/notes/:id/stream
- * @desc    Stream the raw audio file from disk
+ * @desc    Stream the raw audio file from disk (requires active claimed session)
  */
 export const streamNote = async (req, res) => {
   try {
     const { id } = req.params;
-    const note = await Note.findOne({ customId: id });
+    if (!isValidNoteId(id)) {
+      return res.status(400).json({ error: 'Invalid note ID' });
+    }
 
-    if (!note || note.isListened === true) {
+    const note = await Note.findOne({ customId: id }).select('+playbackSessionHash');
+    const rawToken = extractPlaybackToken(req);
+    const now = new Date();
+
+    // Critical security ordering: authorize session AND atomically renew lease
+    // before touching the filesystem, checking content type, or parsing Range headers.
+    if (!note || isNoteUnavailable(note, now) || !verifyPlaybackSession(note, rawToken, now)) {
       return res.status(404).json({ error: 'Message expired or destroyed' });
     }
 
-    const absolutePath = resolveUploadFilePath(note.filePath);
+    const renewedNote = await renewActivePlaybackLease({
+      noteId: id,
+      existingNote: note,
+      rawToken,
+      now
+    });
+
+    if (!renewedNote) {
+      return res.status(404).json({ error: 'Message expired or destroyed' });
+    }
+
+    const absolutePath = resolveUploadFilePath(renewedNote.filePath);
 
     if (!fs.existsSync(absolutePath)) {
       await Note.deleteOne({ customId: id });
       return res.status(404).json({ error: 'Message expired or destroyed' });
     }
 
-    const contentType = getContentTypeForNote(note);
+    const contentType = getContentTypeForNote(renewedNote);
     if (!contentType) {
       return res.status(415).json({ error: 'Unsupported audio format' });
     }
+
+    // Refresh cookie Max-Age using the original token (never rotated)
+    res.setHeader(
+      'Set-Cookie',
+      buildPlaybackCookie({
+        noteId: renewedNote.customId,
+        token: rawToken,
+        leaseExpiresAt: renewedNote.playbackLeaseExpiresAt,
+        now
+      })
+    );
 
     const stat = fs.statSync(absolutePath);
     const fileSize = stat.size;
@@ -275,7 +396,8 @@ export const streamNote = async (req, res) => {
           'Content-Range': `bytes ${start}-${end}/${fileSize}`,
           'Accept-Ranges': 'bytes',
           'Content-Length': chunkSize,
-          'Content-Type': contentType
+          'Content-Type': contentType,
+          'Cache-Control': 'private, no-store'
         },
         res
       });
@@ -286,7 +408,8 @@ export const streamNote = async (req, res) => {
         headers: {
           'Content-Length': fileSize,
           'Accept-Ranges': 'bytes',
-          'Content-Type': contentType
+          'Content-Type': contentType,
+          'Cache-Control': 'private, no-store'
         },
         res
       });
@@ -303,33 +426,101 @@ export const streamNote = async (req, res) => {
 };
 
 /**
+ * @route   POST /api/notes/:id/heartbeat
+ * @desc    Atomically renew the active inactivity lease for a claimed playback session.
+ *          Prevents premature lease/cookie expiry during long (>5 min) buffered playback.
+ */
+export const heartbeatNote = async (req, res) => {
+  try {
+    const { id } = req.params;
+    if (!isValidNoteId(id)) {
+      return res.status(400).json({ error: 'Invalid note ID' });
+    }
+
+    const note = await Note.findOne({ customId: id }).select('+playbackSessionHash');
+    const rawToken = extractPlaybackToken(req);
+    const now = new Date();
+
+    if (!note || isNoteUnavailable(note, now) || !verifyPlaybackSession(note, rawToken, now)) {
+      return res.status(404).json({ error: 'Message expired or destroyed' });
+    }
+
+    const renewedNote = await renewActivePlaybackLease({
+      noteId: id,
+      existingNote: note,
+      rawToken,
+      now
+    });
+
+    if (!renewedNote) {
+      return res.status(404).json({ error: 'Message expired or destroyed' });
+    }
+
+    // Refresh the existing HttpOnly cookie without rotating the token
+    res.setHeader(
+      'Set-Cookie',
+      buildPlaybackCookie({
+        noteId: renewedNote.customId,
+        token: rawToken,
+        leaseExpiresAt: renewedNote.playbackLeaseExpiresAt,
+        now
+      })
+    );
+
+    return res.status(200).json({
+      success: true,
+      playbackLeaseExpiresAt: renewedNote.playbackLeaseExpiresAt
+    });
+  } catch (error) {
+    console.error('[Heartbeat] Error renewing playback lease:', error);
+    return res.status(500).json({ error: 'Server error while renewing playback lease' });
+  }
+};
+
+/**
+ * @route   POST /api/notes/:id/complete
+ * @desc    Mark a claimed playback session CONSUMED and clean up audio/metadata.
+ *          Requires the owning HttpOnly playback cookie.
+ */
+export const completeNote = async (req, res) => {
+  try {
+    const { id } = req.params;
+    if (!isValidNoteId(id)) {
+      return res.status(400).json({ error: 'Invalid note ID' });
+    }
+
+    const rawToken = extractPlaybackToken(req);
+    const result = await completePlaybackNote({
+      noteId: id,
+      rawToken,
+      now: new Date()
+    });
+
+    if (result.clearCookie) {
+      res.setHeader('Set-Cookie', buildClearPlaybackCookie(id));
+    }
+
+    return res
+      .status(result.statusCode)
+      .json(result.ok ? result.body : { error: result.error });
+  } catch (error) {
+    console.error('[Complete] Error completing note:', error);
+    return res.status(500).json({ error: 'Server error while completing note' });
+  }
+};
+
+/**
  * @route   POST /api/notes/:id/destroy
- * @desc    Permanently delete audio file and remove note document
+ * @desc    Permanently destroy a note and remove audio/metadata.
+ *          NOTE: Remains unauthenticated until Phase 3 Tasks 3.1-3.2 add sender authorization.
  */
 export const destroyNote = async (req, res) => {
   try {
     const { id } = req.params;
-    const note = await Note.findOne({ customId: id });
-
-    if (note) {
-      const absolutePath = resolveUploadFilePath(note.filePath);
-
-      // Delete physical file before removing metadata so failures stay recoverable
-      try {
-        fs.unlinkSync(absolutePath);
-      } catch (err) {
-        if (err.code !== 'ENOENT') {
-          console.error('[Destroy] Failed to delete audio file:', err.code || err.message);
-          return res.status(500).json({
-            error: 'Failed to delete audio file; note retained for retry'
-          });
-        }
-      }
-
-      await Note.deleteOne({ customId: id });
-    }
-
-    return res.status(200).json({ success: true });
+    const result = await destroyNoteById({ noteId: id, now: new Date() });
+    return res
+      .status(result.statusCode)
+      .json(result.ok ? result.body : { error: result.error });
   } catch (error) {
     console.error('[Destroy] Error destroying note:', error);
     return res.status(500).json({ error: 'Server error while destroying note' });

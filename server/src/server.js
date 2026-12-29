@@ -10,9 +10,19 @@ import {
   getDatabaseStatus,
   isDatabaseReady
 } from './config/db.js';
-import { getUploadsDir, resolveUploadFilePath } from './config/paths.js';
+import {
+  DEFAULT_EXPIRY_BATCH_SIZE,
+  DEFAULT_EXPIRY_INTERVAL_MS,
+  DEFAULT_ORPHAN_GRACE_PERIOD_MS,
+  DEFAULT_ORPHAN_INTERVAL_MS,
+  migrateLegacyCreatedAtTtlIndex,
+  runOrphanRecovery,
+  startExpiryWorker,
+  startOrphanRecoveryWorker,
+  stopExpiryWorker,
+  stopOrphanRecoveryWorker
+} from './services/expiryService.js';
 import noteRoutes from './routes/noteRoutes.js';
-import fs from 'fs/promises';
 
 
 dotenv.config();
@@ -34,6 +44,7 @@ const isMainModule = (() => {
 
 let activeServer = null;
 let activeCleanupTimer = null;
+let activeExpiryTimer = null;
 let shutdownPromise = null;
 
 // CORS configuration
@@ -132,39 +143,25 @@ app.use((err, req, res, next) => {
   });
 });
 
-// Background cleanup for expired audio files
-export const cleanupOrphanFiles = async () => {
-  const uploadsDir = getUploadsDir();
-  const maxAge = 24 * 60 * 60 * 1000; // 24 hours
-  const now = Date.now();
-
-  try {
-    const files = await fs.readdir(uploadsDir, { withFileTypes: true });
-
-    for (const file of files) {
-      if (file.name === '.gitkeep' || !file.isFile() || file.isSymbolicLink()) continue;
-
-      const filePath = resolveUploadFilePath(file.name);
-      const stats = await fs.lstat(filePath);
-      if (!stats.isFile() || stats.isSymbolicLink()) continue;
-
-      if (now - stats.mtimeMs > maxAge) {
-        await fs.unlink(filePath);
-        console.log(`[Cleanup] Deleted expired audio: ${file.name}`);
-      }
-    }
-  } catch (error) {
-    console.error('[Cleanup] Error:', error.message);
-  }
-};
+// Compatibility export for database-aware orphan-file recovery (Task 2.6)
+export const cleanupOrphanFiles = (options) => runOrphanRecovery(options);
 
 export const startServer = async ({
   port = PORT,
   uri,
-  cleanupIntervalMs = 60 * 60 * 1000
+  cleanupIntervalMs = DEFAULT_ORPHAN_INTERVAL_MS,
+  orphanGracePeriodMs = DEFAULT_ORPHAN_GRACE_PERIOD_MS,
+  expiryIntervalMs = DEFAULT_EXPIRY_INTERVAL_MS,
+  expiryBatchSize = DEFAULT_EXPIRY_BATCH_SIZE
 } = {}) => {
-  // Ensure MongoDB is connected before opening the HTTP listener or starting background jobs
+  // Ensure MongoDB is connected and legacy TTL index is migrated before listening or starting workers
   await connectDB(uri);
+  try {
+    await migrateLegacyCreatedAtTtlIndex();
+  } catch (error) {
+    await disconnectDB().catch(() => {});
+    throw error;
+  }
 
   let server;
   try {
@@ -186,15 +183,19 @@ export const startServer = async ({
     throw error;
   }
 
-  // Run cleanup on startup and schedule hourly runs only after startup succeeds
-  cleanupOrphanFiles();
-  const cleanupTimer = setInterval(cleanupOrphanFiles, cleanupIntervalMs);
-  if (typeof cleanupTimer.unref === 'function') {
-    cleanupTimer.unref();
-  }
+  // Start DB-driven expiry worker and DB-aware orphan-file recovery after startup succeeds
+  const expiryTimer = startExpiryWorker({
+    intervalMs: expiryIntervalMs,
+    batchSize: expiryBatchSize
+  });
+  const cleanupTimer = startOrphanRecoveryWorker({
+    intervalMs: cleanupIntervalMs,
+    gracePeriodMs: orphanGracePeriodMs
+  });
 
   activeServer = server;
   activeCleanupTimer = cleanupTimer;
+  activeExpiryTimer = expiryTimer;
   shutdownPromise = null;
 
   const address = server.address();
@@ -202,13 +203,14 @@ export const startServer = async ({
   console.log(`[VaporMic Server] Running on http://localhost:${boundPort}`);
   console.log(`[VaporMic Server] Allowed Client URL: ${CLIENT_URL}`);
 
-  return { server, cleanupTimer };
+  return { server, cleanupTimer, expiryTimer };
 };
 
 export const shutdown = ({
   signal = 'shutdown',
   server = activeServer,
   cleanupTimer = activeCleanupTimer,
+  expiryTimer = activeExpiryTimer,
   timeoutMs = 10000
 } = {}) => {
   if (shutdownPromise) {
@@ -222,6 +224,13 @@ export const shutdown = ({
       clearInterval(cleanupTimer);
       if (cleanupTimer === activeCleanupTimer) {
         activeCleanupTimer = null;
+      }
+    }
+
+    if (expiryTimer) {
+      clearInterval(expiryTimer);
+      if (expiryTimer === activeExpiryTimer) {
+        activeExpiryTimer = null;
       }
     }
 
@@ -252,6 +261,11 @@ export const shutdown = ({
     }
 
     try {
+      // Wait for any in-flight expiry and orphan-recovery sweeps before disconnecting MongoDB
+      await Promise.all([
+        stopExpiryWorker(expiryTimer),
+        stopOrphanRecoveryWorker(cleanupTimer)
+      ]);
       await disconnectDB();
     } finally {
       if (safetyTimer) {

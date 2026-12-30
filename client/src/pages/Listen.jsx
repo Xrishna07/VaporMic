@@ -6,42 +6,86 @@ import {
   Flame,
   AlertTriangle,
   Clock,
-  Mic, 
+  Mic,
   ShieldAlert,
   Trash2,
-  Volume2,
-  Loader2,
-  Sparkles
+  Loader2
 } from 'lucide-react';
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL || '';
 const HEARTBEAT_INTERVAL_MS = 60_000;
 
+const getEffectiveDuration = (audioEl, mediaDuration, serverDuration) => {
+  if (audioEl && Number.isFinite(audioEl.duration) && audioEl.duration > 0) {
+    return audioEl.duration;
+  }
+  if (Number.isFinite(mediaDuration) && mediaDuration > 0) {
+    return mediaDuration;
+  }
+  if (Number.isFinite(serverDuration) && serverDuration > 0) {
+    return serverDuration;
+  }
+  return 0;
+};
+
+const formatTime = (seconds) => {
+  if (!Number.isFinite(seconds) || seconds < 0) return '00:00';
+  const mins = Math.floor(seconds / 60);
+  const secs = Math.floor(seconds % 60);
+  return `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
+};
+
 export default function Listen() {
   const { id } = useParams();
 
-  // State: 'checking' | 'ready' | 'playing' | 'paused' | 'burned' | 'completion_error'
+  // State: 'checking' | 'ready' | 'playing' | 'paused' | 'burned' | 'completion_error' | 'rate_limited' | 'load_error'
   const [status, setStatus] = useState('checking');
-  const [noteData, setNoteData] = useState(null);
   const [errorMessage, setErrorMessage] = useState('');
   const [currentTime, setCurrentTime] = useState(0);
-  const [duration, setDuration] = useState(0);
+  // Keep server-provided duration separate from browser-reported media metadata
+  const [serverDuration, setServerDuration] = useState(0);
+  const [mediaDuration, setMediaDuration] = useState(0);
   const [progress, setProgress] = useState(0);
   const [isBurning, setIsBurning] = useState(false);
   const [hasClaimed, setHasClaimed] = useState(false);
   const [isClaiming, setIsClaiming] = useState(false);
   const [verifyAttempt, setVerifyAttempt] = useState(0);
-  const [streamUrl, setStreamUrl] = useState('');
   const [playbackError, setPlaybackError] = useState('');
   const [completionError, setCompletionError] = useState('');
 
   const audioRef = useRef(null);
+  const isMountedRef = useRef(true);
+  const noteSessionRef = useRef(0);
+  const lastNoteIdRef = useRef(id);
+  const isClaimingRef = useRef(false);
+  const isResumingRef = useRef(false);
   const isCompletingRef = useRef(false);
   const completionDoneRef = useRef(false);
-  const isMountedRef = useRef(true);
+  const hasClaimedRef = useRef(false);
+  const streamUrlRef = useRef('');
+  const serverDurationRef = useRef(0);
+  const mediaDurationRef = useRef(0);
+  const playbackRafRef = useRef(null);
   const heartbeatTimerRef = useRef(null);
   const heartbeatInFlightRef = useRef(false);
   const heartbeatGenerationRef = useRef(0);
+  const sendHeartbeatRef = useRef(null);
+  const syncPlaybackProgressRef = useRef(null);
+
+  useEffect(() => {
+    serverDurationRef.current = serverDuration;
+  }, [serverDuration]);
+
+  useEffect(() => {
+    mediaDurationRef.current = mediaDuration;
+  }, [mediaDuration]);
+
+  const stopPlaybackRaf = () => {
+    if (playbackRafRef.current !== null) {
+      cancelAnimationFrame(playbackRafRef.current);
+      playbackRafRef.current = null;
+    }
+  };
 
   const stopHeartbeat = () => {
     heartbeatGenerationRef.current += 1;
@@ -51,9 +95,42 @@ export default function Listen() {
     }
   };
 
-  const sendHeartbeat = async () => {
+  const stopAndClearAudio = (audioEl) => {
+    if (!audioEl) return;
+    try {
+      audioEl.pause();
+      audioEl.removeAttribute('src');
+      audioEl.load();
+    } catch {
+      // Ignore audio teardown errors on unmounting/detached elements
+    }
+  };
+
+  const isCurrentSession = (sessionId) =>
+    isMountedRef.current && noteSessionRef.current === sessionId;
+
+  const syncPlaybackProgress = () => {
+    const audio = audioRef.current;
+    if (!audio) return;
+    const total = getEffectiveDuration(
+      audio,
+      mediaDurationRef.current,
+      serverDurationRef.current
+    );
+    const rawCur =
+      Number.isFinite(audio.currentTime) && audio.currentTime >= 0
+        ? audio.currentTime
+        : 0;
+    const clampedCur = total > 0 ? Math.min(rawCur, total) : rawCur;
+    const nextProgress =
+      total > 0 ? Math.max(0, Math.min(100, (clampedCur / total) * 100)) : 0;
+    setCurrentTime(clampedCur);
+    setProgress(nextProgress);
+  };
+
+  const sendHeartbeat = async (expectedSessionId = noteSessionRef.current) => {
     if (
-      !isMountedRef.current ||
+      !isCurrentSession(expectedSessionId) ||
       isCompletingRef.current ||
       completionDoneRef.current ||
       heartbeatInFlightRef.current
@@ -70,9 +147,9 @@ export default function Listen() {
         credentials: 'include'
       });
 
-      // Ignore stale responses if stopped, paused, completed, or unmounted
+      // Ignore stale responses if stopped, paused, completed, route changed, or unmounted
       if (
-        !isMountedRef.current ||
+        !isCurrentSession(expectedSessionId) ||
         generation !== heartbeatGenerationRef.current ||
         isCompletingRef.current ||
         completionDoneRef.current
@@ -83,20 +160,18 @@ export default function Listen() {
       if (res.status === 404 || res.status === 400) {
         const data = await res.json().catch(() => ({}));
         stopHeartbeat();
-        if (audioRef.current) {
-          audioRef.current.pause();
-          audioRef.current.removeAttribute('src');
-          audioRef.current.load();
-        }
-        setStreamUrl('');
+        stopPlaybackRaf();
+        hasClaimedRef.current = false;
+        streamUrlRef.current = '';
+        stopAndClearAudio(audioRef.current);
         setHasClaimed(false);
-        setErrorMessage(data.error || 'Message expired or destroyed');
+        setErrorMessage(data.error || 'Voice note unavailable');
         setStatus('burned');
         return 'unavailable';
       }
 
       if (!res.ok) {
-        // Transient server error: keep local playback active and retry next tick
+        // Transient server error / 429: keep local playback active and retry next tick
         return 'error';
       }
 
@@ -105,65 +180,118 @@ export default function Listen() {
       // Transient network error: retry on next scheduled heartbeat
       return 'error';
     } finally {
-      heartbeatInFlightRef.current = false;
+      if (noteSessionRef.current === expectedSessionId) {
+        heartbeatInFlightRef.current = false;
+      }
     }
   };
 
-  // Format seconds into MM:SS
-  const formatTime = (seconds) => {
-    if (isNaN(seconds) || seconds < 0) return '00:00';
-    const mins = Math.floor(seconds / 60);
-    const secs = Math.floor(seconds % 60);
-    return `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
-  };
-
-  // Step 1: Verify note status on mount
+  // Sync latest helper closures outside render for interval/rAF effects
   useEffect(() => {
-    let isMounted = true;
+    syncPlaybackProgressRef.current = syncPlaybackProgress;
+    sendHeartbeatRef.current = sendHeartbeat;
+  });
+
+  // Step 1: Reset state on route change (:id) and fetch read-only note metadata (never claims playback)
+  useEffect(() => {
     isMountedRef.current = true;
+    const sessionId = ++noteSessionRef.current;
+    const audioElAtSetup = audioRef.current;
+    const isRouteChange = lastNoteIdRef.current !== id;
+    lastNoteIdRef.current = id;
+
+    // Clear all guards/state from any previous note on route change
+    isClaimingRef.current = false;
+    isResumingRef.current = false;
+    isCompletingRef.current = false;
+    completionDoneRef.current = false;
+    heartbeatInFlightRef.current = false;
+    hasClaimedRef.current = false;
+    streamUrlRef.current = '';
+    stopHeartbeat();
+    stopPlaybackRaf();
+
+    if (isRouteChange) {
+      serverDurationRef.current = 0;
+      mediaDurationRef.current = 0;
+      setStatus('checking');
+      setErrorMessage('');
+      setCurrentTime(0);
+      setServerDuration(0);
+      setMediaDuration(0);
+      setProgress(0);
+      setIsBurning(false);
+      setHasClaimed(false);
+      setIsClaiming(false);
+      setPlaybackError('');
+      setCompletionError('');
+    }
 
     const verifyNote = async () => {
       try {
         const response = await fetch(`${API_BASE}/api/notes/${id}`);
         const data = await response.json().catch(() => ({}));
 
-        if (!isMounted) return;
+        if (!isCurrentSession(sessionId)) return;
 
         if (response.status === 429) {
-          setStatus('rate_limited');
           setErrorMessage(
             data.error || 'Too many requests. Please wait a moment and try again.'
           );
+          setStatus('rate_limited');
           return;
         }
 
-        if (response.status === 404 || !response.ok) {
+        if (response.status === 404 || response.status === 400) {
+          setErrorMessage(data.error || 'Voice note unavailable');
           setStatus('burned');
-          setErrorMessage(data.error || 'Message expired or destroyed');
           return;
         }
 
-        setNoteData(data.note);
-        setDuration(data.note.duration || 0);
+        if (!response.ok) {
+          setErrorMessage(
+            data.error || 'Unable to reach the server right now. Please try again.'
+          );
+          setStatus('load_error');
+          return;
+        }
+
+        const fetchedDuration = Number(data.note?.duration);
+        const safeDuration =
+          Number.isFinite(fetchedDuration) && fetchedDuration > 0
+            ? fetchedDuration
+            : 0;
+        serverDurationRef.current = safeDuration;
+        mediaDurationRef.current = 0;
+        setServerDuration(safeDuration);
+        setMediaDuration(0);
+        setCurrentTime(0);
+        setProgress(0);
+        setErrorMessage('');
         setStatus('ready');
       } catch (err) {
-        if (!isMounted) return;
+        if (!isCurrentSession(sessionId)) return;
         console.error('Failed to verify note:', err);
-        setStatus('burned');
-        setErrorMessage('Message expired or destroyed');
+        setErrorMessage(
+          'Network error while checking this voice note. Please check your connection and try again.'
+        );
+        setStatus('load_error');
       }
     };
 
     verifyNote();
 
     return () => {
-      isMounted = false;
       isMountedRef.current = false;
+      noteSessionRef.current += 1;
+      isClaimingRef.current = false;
+      isResumingRef.current = false;
+      isCompletingRef.current = false;
+      heartbeatInFlightRef.current = false;
       stopHeartbeat();
-      // Cleanup audio element if playing
-      if (audioRef.current) {
-        audioRef.current.pause();
-        audioRef.current.src = '';
+      stopPlaybackRaf();
+      if (audioElAtSetup) {
+        stopAndClearAudio(audioElAtSetup);
       }
     };
   }, [id, verifyAttempt]);
@@ -175,16 +303,16 @@ export default function Listen() {
       return undefined;
     }
 
-    // Clear any existing timer before scheduling a new one to avoid duplicates
     if (heartbeatTimerRef.current) {
       clearInterval(heartbeatTimerRef.current);
       heartbeatTimerRef.current = null;
     }
 
+    const sessionId = noteSessionRef.current;
     const activeGeneration = heartbeatGenerationRef.current;
     heartbeatTimerRef.current = setInterval(() => {
       if (
-        !isMountedRef.current ||
+        !isCurrentSession(sessionId) ||
         activeGeneration !== heartbeatGenerationRef.current ||
         isCompletingRef.current ||
         completionDoneRef.current
@@ -192,30 +320,59 @@ export default function Listen() {
         stopHeartbeat();
         return;
       }
-      sendHeartbeat();
+      if (sendHeartbeatRef.current) {
+        sendHeartbeatRef.current(sessionId);
+      }
     }, HEARTBEAT_INTERVAL_MS);
 
     return () => {
       stopHeartbeat();
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [hasClaimed, status, id]);
+
+  // Smooth requestAnimationFrame progress updates while playing (never triggers completion itself)
+  useEffect(() => {
+    stopPlaybackRaf();
+    if (!hasClaimed || status !== 'playing') {
+      return undefined;
+    }
+
+    const sessionId = noteSessionRef.current;
+    const tick = () => {
+      if (!isCurrentSession(sessionId)) {
+        playbackRafRef.current = null;
+        return;
+      }
+      const audio = audioRef.current;
+      if (!audio || audio.paused || audio.ended) {
+        playbackRafRef.current = null;
+        return;
+      }
+      if (syncPlaybackProgressRef.current) {
+        syncPlaybackProgressRef.current();
+      }
+      playbackRafRef.current = requestAnimationFrame(tick);
+    };
+
+    playbackRafRef.current = requestAnimationFrame(tick);
+    return () => {
+      stopPlaybackRaf();
+    };
   }, [hasClaimed, status, id]);
 
   // Step 2: Complete claimed playback session via credentialed POST /complete
   const completePlayback = async () => {
     if (isCompletingRef.current || completionDoneRef.current) return;
+    const sessionId = noteSessionRef.current;
     isCompletingRef.current = true;
     stopHeartbeat();
+    stopPlaybackRaf();
     setIsBurning(true);
     setCompletionError('');
 
     // Immediately disable local playback so audio cannot be replayed while completing
-    if (audioRef.current) {
-      audioRef.current.pause();
-      audioRef.current.removeAttribute('src');
-      audioRef.current.load();
-    }
-    setStreamUrl('');
+    streamUrlRef.current = '';
+    stopAndClearAudio(audioRef.current);
 
     try {
       const response = await fetch(`${API_BASE}/api/notes/${id}/complete`, {
@@ -224,8 +381,11 @@ export default function Listen() {
       });
       const data = await response.json().catch(() => ({}));
 
+      if (!isCurrentSession(sessionId)) return;
+
       if (response.ok) {
         completionDoneRef.current = true;
+        hasClaimedRef.current = false;
         setHasClaimed(false);
         setStatus('burned');
         return;
@@ -233,26 +393,30 @@ export default function Listen() {
 
       if (response.status === 404 || response.status === 400) {
         completionDoneRef.current = true;
+        hasClaimedRef.current = false;
         setHasClaimed(false);
-        setErrorMessage(data.error || 'Message expired or destroyed');
+        setErrorMessage(data.error || 'Voice note unavailable');
         setStatus('burned');
         return;
       }
 
-      // Server cleanup failure (e.g. 500): do NOT claim destruction succeeded
+      // Server cleanup failure (e.g. 500/429): do NOT claim destruction succeeded
       setCompletionError(
         data.error || 'The note was ended, but server cleanup failed. Please retry cleanup.'
       );
       setStatus('completion_error');
     } catch (err) {
+      if (!isCurrentSession(sessionId)) return;
       console.error('Failed to complete note on server:', err);
       setCompletionError(
         'Network error while finalizing this note. Local playback has been disabled; please retry cleanup.'
       );
       setStatus('completion_error');
     } finally {
-      isCompletingRef.current = false;
-      setIsBurning(false);
+      if (noteSessionRef.current === sessionId) {
+        isCompletingRef.current = false;
+        setIsBurning(false);
+      }
     }
   };
 
@@ -261,10 +425,11 @@ export default function Listen() {
     if (isCompletingRef.current || completionDoneRef.current) return;
     const audio = audioRef.current;
     if (!audio) return;
+    const sessionId = noteSessionRef.current;
 
-    if (!hasClaimed) {
-      if (isClaiming) return;
-
+    if (!hasClaimedRef.current) {
+      if (isClaimingRef.current) return;
+      isClaimingRef.current = true;
       setIsClaiming(true);
       setPlaybackError('');
 
@@ -275,71 +440,125 @@ export default function Listen() {
         });
         const claimData = await claimRes.json().catch(() => ({}));
 
+        if (!isCurrentSession(sessionId)) return;
+
         if (!claimRes.ok) {
           if (claimRes.status === 404 || claimRes.status === 400) {
-            setErrorMessage(claimData.error || 'Message expired or destroyed');
+            setErrorMessage(claimData.error || 'Voice note unavailable');
             setStatus('burned');
             return;
           }
+          // Retryable claim failure (e.g. 429, 500, 503): keep note ready for safe retry
           setPlaybackError(
             claimData.error || 'Unable to start playback right now. Please try again.'
           );
           return;
         }
 
-        if (claimData.note?.duration) {
-          setDuration(claimData.note.duration);
+        const claimedDuration = Number(claimData.note?.duration);
+        if (Number.isFinite(claimedDuration) && claimedDuration > 0) {
+          serverDurationRef.current = claimedDuration;
+          setServerDuration(claimedDuration);
         }
 
         const nextStreamUrl = `${API_BASE}/api/notes/${id}/stream`;
+        hasClaimedRef.current = true;
+        streamUrlRef.current = nextStreamUrl;
         audio.src = nextStreamUrl;
-        setStreamUrl(nextStreamUrl);
         setHasClaimed(true);
 
         try {
           await audio.play();
-          setStatus('playing');
+          if (isCurrentSession(sessionId) && !isCompletingRef.current && !completionDoneRef.current) {
+            setStatus('playing');
+          }
         } catch (playError) {
+          if (!isCurrentSession(sessionId)) return;
           console.error('Audio play error:', playError);
-          setPlaybackError('Playback failed or your session expired. Please try again.');
+          setPlaybackError('Playback could not start. Press Play to retry.');
           setStatus('paused');
         }
       } catch (err) {
+        if (!isCurrentSession(sessionId)) return;
         console.error('Failed to claim note:', err);
-        setPlaybackError('Network error while starting playback. Please try again.');
+        setPlaybackError(
+          'Network error while starting playback. Press Play to retry safely.'
+        );
       } finally {
-        setIsClaiming(false);
+        if (noteSessionRef.current === sessionId) {
+          isClaimingRef.current = false;
+          setIsClaiming(false);
+        }
       }
       return;
     }
 
     if (audio.paused) {
+      if (isResumingRef.current) return;
+      isResumingRef.current = true;
       setPlaybackError('');
-      // Validate and renew the session immediately when resuming paused playback
-      const hbResult = await sendHeartbeat();
-      if (hbResult === 'unavailable' || isCompletingRef.current || completionDoneRef.current) {
-        return;
-      }
       try {
-        await audio.play();
-        if (!isCompletingRef.current && !completionDoneRef.current) {
-          setStatus('playing');
+        // Validate and renew the session immediately when resuming paused playback
+        const hbResult = await sendHeartbeat(sessionId);
+        if (
+          !isCurrentSession(sessionId) ||
+          hbResult === 'unavailable' ||
+          isCompletingRef.current ||
+          completionDoneRef.current
+        ) {
+          return;
         }
-      } catch (e) {
-        console.error('Audio play error:', e);
-        setPlaybackError('Playback could not resume. Your session may have expired.');
-        setStatus('paused');
+        try {
+          await audio.play();
+          if (isCurrentSession(sessionId) && !isCompletingRef.current && !completionDoneRef.current) {
+            setStatus('playing');
+          }
+        } catch (e) {
+          if (!isCurrentSession(sessionId)) return;
+          console.error('Audio play error:', e);
+          setPlaybackError('Playback could not resume. Please try again.');
+          setStatus('paused');
+        }
+      } finally {
+        if (noteSessionRef.current === sessionId) {
+          isResumingRef.current = false;
+        }
       }
     } else {
+      isResumingRef.current = false;
       stopHeartbeat();
+      stopPlaybackRaf();
       audio.pause();
+      syncPlaybackProgress();
       setStatus('paused');
     }
   };
 
+  // Accept browser-reported media duration ONLY when finite and positive;
+  // never overwrite valid server-provided duration with Infinity or NaN.
+  const handleMediaDurationUpdate = () => {
+    const audio = audioRef.current;
+    if (!audio) return;
+    if (Number.isFinite(audio.duration) && audio.duration > 0) {
+      mediaDurationRef.current = audio.duration;
+      setMediaDuration(audio.duration);
+    }
+    syncPlaybackProgress();
+  };
+
   const handleAudioError = () => {
-    if (!hasClaimed || !streamUrl) return;
+    // Ignore errors triggered during completion teardown, unmount, or before claiming
+    if (
+      !isMountedRef.current ||
+      isCompletingRef.current ||
+      completionDoneRef.current ||
+      !hasClaimedRef.current ||
+      !streamUrlRef.current
+    ) {
+      return;
+    }
     stopHeartbeat();
+    stopPlaybackRaf();
     if (audioRef.current) {
       audioRef.current.pause();
     }
@@ -348,33 +567,56 @@ export default function Listen() {
   };
 
   const handleTimeUpdate = () => {
-    if (audioRef.current) {
-      const cur = audioRef.current.currentTime;
-      const total = audioRef.current.duration || duration || 1;
-      setCurrentTime(cur);
-      setProgress((cur / total) * 100);
-    }
+    syncPlaybackProgress();
   };
 
-  const handleLoadedMetadata = () => {
-    if (audioRef.current && audioRef.current.duration) {
-      setDuration(audioRef.current.duration);
-    }
-  };
-
-  // Signal completion to backend when audio reaches the end
+  // Completion is strictly triggered by the real audio ended event or manual Burn Note Now
   const handleAudioEnded = () => {
+    stopPlaybackRaf();
+    const total = getEffectiveDuration(
+      audioRef.current,
+      mediaDurationRef.current,
+      serverDurationRef.current
+    );
+    if (total > 0) {
+      setCurrentTime(total);
+    }
+    setProgress(100);
     completePlayback();
   };
 
   const handleSeek = (e) => {
-    const seekPercent = parseFloat(e.target.value);
-    if (audioRef.current) {
-      const total = audioRef.current.duration || duration;
-      audioRef.current.currentTime = (seekPercent / 100) * total;
-      setProgress(seekPercent);
+    if (!hasClaimedRef.current || isCompletingRef.current || completionDoneRef.current) {
+      return;
+    }
+    const rawSeek = parseFloat(e.target.value);
+    const audio = audioRef.current;
+    if (!audio || !Number.isFinite(rawSeek)) return;
+
+    const clampedPercent = Math.max(0, Math.min(100, rawSeek));
+    const total = getEffectiveDuration(
+      audio,
+      mediaDurationRef.current,
+      serverDurationRef.current
+    );
+    if (total <= 0) return;
+
+    const targetTime = Math.max(0, Math.min(total, (clampedPercent / 100) * total));
+    try {
+      audio.currentTime = targetTime;
+      setPlaybackError('');
+      const actualTime =
+        Number.isFinite(audio.currentTime) && audio.currentTime >= 0
+          ? Math.min(audio.currentTime, total)
+          : targetTime;
+      setCurrentTime(actualTime);
+      setProgress(Math.max(0, Math.min(100, (actualTime / total) * 100)));
+    } catch {
+      setPlaybackError('Seeking is not available until audio metadata finishes loading.');
     }
   };
+
+  const displayDuration = getEffectiveDuration(null, mediaDuration, serverDuration);
 
   return (
     <div className="flex-1 flex flex-col items-center justify-center p-4 sm:p-8 max-w-xl mx-auto w-full">
@@ -389,7 +631,38 @@ export default function Listen() {
         </div>
       )}
 
-      {/* RATE LIMITED STATE (retryable; never falsely labeled burned) */}
+      {/* RETRYABLE NETWORK / SERVER LOAD ERROR STATE */}
+      {status === 'load_error' && (
+        <div className="w-full bg-zinc-900/60 border border-amber-800/70 rounded-3xl p-8 sm:p-10 backdrop-blur-xl text-center flex flex-col items-center relative overflow-hidden shadow-2xl">
+          <div className="relative mb-6">
+            <div className="w-20 h-20 rounded-2xl bg-zinc-950/80 border border-amber-700/60 flex items-center justify-center text-amber-400 shadow-xl">
+              <AlertTriangle className="w-10 h-10" />
+            </div>
+          </div>
+
+          <h2 className="text-2xl sm:text-3xl font-extrabold text-white tracking-tight">
+            Unable to Load Note
+          </h2>
+
+          <p className="text-zinc-300 text-xs sm:text-sm mt-3 max-w-md leading-relaxed">
+            {errorMessage || 'A temporary error occurred while checking this voice note. Please try again.'}
+          </p>
+
+          <div className="mt-8 pt-6 border-t border-zinc-800/80 w-full flex flex-col sm:flex-row items-center justify-center gap-3">
+            <button
+              onClick={() => {
+                setStatus('checking');
+                setVerifyAttempt((prev) => prev + 1);
+              }}
+              className="w-full sm:w-auto px-6 py-3 rounded-xl bg-amber-600 hover:bg-amber-500 text-white font-semibold text-xs sm:text-sm flex items-center justify-center gap-2 shadow-lg transition-all cursor-pointer"
+            >
+              <span>Try Again</span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* RATE LIMITED STATE (retryable; never falsely labeled unavailable) */}
       {status === 'rate_limited' && (
         <div className="w-full bg-zinc-900/60 border border-amber-800/70 rounded-3xl p-8 sm:p-10 backdrop-blur-xl text-center flex flex-col items-center relative overflow-hidden shadow-2xl">
           <div className="relative mb-6">
@@ -420,10 +693,9 @@ export default function Listen() {
         </div>
       )}
 
-      {/* BURNED / EXPIRED STATE */}
+      {/* UNAVAILABLE STATE (neutral messaging; never reveals claim ownership) */}
       {status === 'burned' && (
         <div className="w-full bg-zinc-900/60 border border-zinc-800/90 rounded-3xl p-8 sm:p-10 backdrop-blur-xl text-center flex flex-col items-center relative overflow-hidden shadow-2xl">
-          {/* Ambient red burn background */}
           <div className="absolute -top-20 -left-20 w-44 h-44 bg-rose-900/20 rounded-full blur-3xl pointer-events-none"></div>
 
           <div className="relative mb-6">
@@ -438,11 +710,11 @@ export default function Listen() {
           </div>
 
           <h2 className="text-2xl sm:text-3xl font-extrabold text-white tracking-tight">
-            Message Burned or Expired
+            Voice Note Unavailable
           </h2>
 
           <p className="text-zinc-400 text-xs sm:text-sm mt-3 max-w-md leading-relaxed">
-            This voice note is no longer available. It may have already been listened to, revoked by the sender, or expired after 24 hours. Copies already buffered or saved by a device cannot be erased.
+            This voice note is no longer available. It may already have been claimed, played, revoked by the sender, or expired after 24 hours. Copies already buffered or saved by a device cannot be erased.
           </p>
 
           <div className="mt-8 pt-6 border-t border-zinc-800/80 w-full flex flex-col sm:flex-row items-center justify-center gap-3">
@@ -498,10 +770,9 @@ export default function Listen() {
       {/* READY / PLAYING / PAUSED STATE */}
       {(status === 'ready' || status === 'playing' || status === 'paused') && (
         <div className="w-full bg-zinc-900/60 border border-zinc-800/90 rounded-3xl p-6 sm:p-8 backdrop-blur-xl shadow-2xl relative overflow-hidden">
-          {/* Subtle Glow */}
           <div className="absolute -top-24 -right-24 w-52 h-52 bg-rose-600/10 rounded-full blur-3xl pointer-events-none"></div>
 
-          {/* Self Destruct Warning Notice */}
+          {/* Single-Listener Notice */}
           <div className="mb-6 p-4 rounded-2xl bg-amber-950/30 border border-amber-800/50 text-amber-200/90 text-xs flex items-start gap-3">
             <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
             <div>
@@ -512,12 +783,14 @@ export default function Listen() {
             </div>
           </div>
 
-          {/* Audio Element: src is attached only after explicit Play claim succeeds */}
+          {/* Audio Element: keyed by note id so route changes never reuse stale media state */}
           <audio
+            key={id}
             ref={audioRef}
             crossOrigin="use-credentials"
+            onLoadedMetadata={handleMediaDurationUpdate}
+            onDurationChange={handleMediaDurationUpdate}
             onTimeUpdate={handleTimeUpdate}
-            onLoadedMetadata={handleLoadedMetadata}
             onEnded={handleAudioEnded}
             onError={handleAudioError}
             controlsList="nodownload"
@@ -565,7 +838,7 @@ export default function Listen() {
               {formatTime(currentTime)}
             </div>
             <p className="text-xs text-zinc-400 font-mono">
-              of {formatTime(duration)}
+              of {formatTime(displayDuration)}
             </p>
           </div>
 
@@ -574,7 +847,7 @@ export default function Listen() {
             <div className="flex items-center gap-4">
               <button
                 onClick={handlePlayPause}
-                disabled={isClaiming}
+                disabled={isClaiming || isBurning}
                 className="w-14 h-14 rounded-2xl bg-gradient-to-tr from-rose-600 to-rose-500 hover:from-rose-500 hover:to-rose-400 active:scale-95 text-white flex items-center justify-center shadow-lg shadow-rose-950/60 transition-all cursor-pointer shrink-0 disabled:opacity-60 disabled:cursor-not-allowed"
                 title={isClaiming ? 'Starting playback...' : status === 'playing' ? 'Pause Note' : 'Play Note'}
               >
@@ -590,7 +863,7 @@ export default function Listen() {
               <div className="flex-1 flex flex-col gap-1.5">
                 <div className="flex justify-between text-xs font-mono text-zinc-400">
                   <span className="text-rose-400 font-medium">{formatTime(currentTime)}</span>
-                  <span>{formatTime(duration)}</span>
+                  <span>{formatTime(displayDuration)}</span>
                 </div>
 
                 <input
@@ -599,8 +872,9 @@ export default function Listen() {
                   max="100"
                   step="0.1"
                   value={progress}
+                  disabled={!hasClaimed || isBurning}
                   onChange={handleSeek}
-                  className="w-full h-2.5 bg-zinc-800 rounded-lg appearance-none cursor-pointer accent-rose-500"
+                  className="w-full h-2.5 bg-zinc-800 rounded-lg appearance-none cursor-pointer accent-rose-500 disabled:opacity-50 disabled:cursor-not-allowed"
                 />
               </div>
             </div>
@@ -624,4 +898,3 @@ export default function Listen() {
     </div>
   );
 }
-

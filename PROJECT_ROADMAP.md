@@ -1094,17 +1094,69 @@ error conditions.
 
 **Files to modify:** - `client/src/pages/Home.jsx`
 
-**Work:** - \[ \] Handle microphone permission denial. - \[ \] Handle
-MediaRecorder errors and stop events. - \[ \] Prevent duplicate
-start/stop operations. - \[ \] Release microphone tracks and audio
-resources when no longer needed. - \[ \] Revoke temporary object URLs
-when appropriate. - \[ \] Keep reset and record-again behavior
+**Work:** - \[x\] Handle microphone permission denial. - \[x\] Handle
+MediaRecorder errors and stop events. - \[x\] Prevent duplicate
+start/stop operations. - \[x\] Release microphone tracks and audio
+resources when no longer needed. - \[x\] Revoke temporary object URLs
+when appropriate. - \[x\] Keep reset and record-again behavior
 consistent.
 
-**Testing/verification:** - \[ \] Test short and normal recordings. - \[
-\] Test repeated record/stop/reset cycles. - \[ \] Test microphone
-permission denial. - \[ \] Test browser/MediaRecorder errors. - \[ \]
+**Testing/verification:** - \[x\] Test short and normal recordings. - \[x\]
+Test repeated record/stop/reset cycles. - \[x\] Test microphone
+permission denial. - \[ \] Test browser/MediaRecorder errors.
+*(Physical microphone disconnection and simulated hardware failure
+testing remain unverified and are deferred to Phase 5.)* - \[x\]
 Verify tracks/resources are released.
+
+**Task 4.1 notes:**
+- Hardened `client/src/pages/Home.jsx` only (no backend changes, no new
+  dependencies, no palette/theme redesign):
+  - Added StrictMode-safe `isMountedRef`, monotonic `recordingSessionRef`
+    generation guard, `isStartingRef`, `isStoppingRef`, and explicit
+    `'starting'` / `'stopping'` transition states with disabled controls.
+  - Checked `isMountedRef` and `recordingSessionRef` immediately after
+    `await getUserMedia()` and inside async callbacks/`catch`/`finally` so
+    cancelled or stale sessions release streams and never clobber a
+    newer session.
+  - Centralized idempotent `releaseVisualizerAndTimer()`,
+    `stopMediaStream()`, and `releaseRecordingResources()` (keeping
+    `ondataavailable`/`onstop`/`onerror` attached during normal stops so
+    final audio chunks arrive before stream teardown).
+  - Separated mount-only cleanup `useEffect(..., [])` from dedicated
+    `audioUrl` revocation `useEffect(..., [audioUrl])`.
+  - Entered `'preview'` exclusively inside `mediaRecorder.onstop` after
+    validating MIME format and non-empty final Blob.
+  - Added `track.onended`, `mediaRecorder.onerror`, specific mic error
+    messages (`NotAllowedError`, `NotFoundError`, `NotReadableError`,
+    `OverconstrainedError`), preview `<audio>` `onError`, visible
+    preview playback rejection error, replay-after-end reset, and safe
+    `handleSeek` guards.
+  - Preserved existing `600s` duration cap, wall-clock elapsed time,
+    MIME selection, canonical extension, and `credentials: 'include'`.
+  - Fixed the preview progress bar `Infinity`-duration bug (Chromium
+    `MediaRecorder` WebM Blobs): added finite positive duration helper
+    `getEffectiveDuration()`, kept recorded elapsed `duration` separate
+    from browser-reported `previewDuration`, added `onLoadedMetadata` /
+    `onDurationChange` guards ignoring `Infinity`/`NaN`, smoothed active
+    playback progress via a single cancelled `requestAnimationFrame` loop
+    (retaining `timeupdate` fallback), clamped progress to `0..100`, and
+    wrapped seeking in `try/catch`.
+- **Manual browser verification results (Task 4.1 complete):**
+  - Normal recording and preview playback confirmed.
+  - Smooth preview progress without sudden jumps confirmed.
+  - Pause, resume, seeking, and replay confirmed.
+  - Rapid Record and Finish clicks handled correctly.
+  - Microphone permission denial shows an appropriate error, and
+    recording recovers after permission is restored.
+  - Repeated recording and reset cycles work correctly.
+  - Microphone indicator disappears after finishing and after
+    refreshing during recording.
+  - Physical microphone disconnection and simulated hardware failure
+    testing remain unverified and are deferred to **Phase 5**.
+- Automated checks passed: **`171/171`** backend tests (`14/14` files),
+  frontend lint (`0` errors, same `7` existing warnings — zero new
+  warnings in `Home.jsx`), production build (`579ms` after preview
+  progress fix), and all `6` existing dev recordings untouched.
 
 **Dependencies:** Phase 1 completion; coordinate with Task 3.4 for
 duration policy.
@@ -1116,16 +1168,67 @@ prevent duplicate submissions.
 
 **Files to modify:** - `client/src/pages/Home.jsx`
 
-**Work:** - \[ \] Show upload progress/status. - \[ \] Prevent duplicate
-upload submissions. - \[ \] Handle network errors, server errors, and
-rate-limit responses. - \[ \] Provide a safe retry path where the note
-has not already been created. - \[ \] Preserve clear success behavior
+**Work:** - \[x\] Show upload progress/status. - \[x\] Prevent duplicate
+upload submissions. - \[x\] Handle network errors, server errors, and
+rate-limit responses. - \[x\] Provide a safe retry path where the note
+has not already been created. - \[x\] Preserve clear success behavior
 after a note is created.
 
-**Testing/verification:** - \[ \] Test successful upload. - \[ \] Test
-network interruption. - \[ \] Test server-side validation errors. - \[
-\] Test rate-limit response. - \[ \] Verify duplicate submissions do not
-create unintended duplicate notes.
+**Testing/verification:** - \[x\] Test successful upload. - \[x\] Test
+network interruption. - \[ \] Test server-side validation errors.
+*(Untested in browser for Task 4.2 UI; deferred to **Phase 5**.)* - \[
+\] Test rate-limit response. *(Upload `429` UI handling untested in
+browser; deferred to **Phase 5**.)* - \[x\] Verify duplicate submissions
+do not create unintended duplicate notes.
+
+**Task 4.2 notes:**
+- Implemented inside `client/src/pages/Home.jsx` only (no backend
+  changes, no new dependencies, no Cancel Upload button, no UI/palette
+  redesign):
+  - Switched `POST /api/notes` to `XMLHttpRequest` with
+    `withCredentials = true` (preserves `FormData` fields and backend
+    API contract; note that actual cookie acceptance depends on browser
+    policies and deployment configuration).
+  - Added synchronous `isUploadingRef`, monotonic `uploadSessionRef`,
+    and `uploadXhrRef` abort cleanup on reset and unmount.
+  - Pauses preview audio and cancels its `rAF` loop before uploading.
+  - Reports genuine byte percentage when `event.lengthComputable` is
+    `true` (indeterminate otherwise), then switches to
+    `"Waiting for Server Confirmation..."` once `xhr.upload.onload`
+    fires (never treats `100%` uploaded bytes as note creation).
+  - Added `60_000` ms timeout, safe JSON parsing (`safeParseJson`),
+    status-specific handling for `400`, `413`, `415`, `429` (including
+    `Retry-After` seconds or HTTP-date when accessible), `500`, `502`,
+    `503`, and `504`, advisory `navigator.onLine` hint, and strict `201`
+    validation (`success === true`, valid note ID, matching
+    `/listen/<id>` URL).
+  - Never auto-retries `POST` requests; warns that retrying may create
+    a second link whenever server-side creation cannot be ruled out
+    (network errors, timeouts, `500`/`502`/`504`, malformed/unexpected
+    `2xx` responses).
+  - Preserves `audioBlob`, `audioUrl`, `previewDuration`, and recorded
+    elapsed `duration` on recoverable failures.
+- **Manual browser verification results (Task 4.2 complete for essential flows):**
+  - Successful upload and link generation confirmed.
+  - Real upload progress observed under 3G throttling.
+  - Single upload request observed during duplicate-click testing.
+  - Offline error handling confirmed.
+  - Recording and preview preserved after upload failure.
+  - Successful retry after reconnecting confirmed.
+  - Sender authorization verified via HTTP `200` destroy request.
+  - Preview playback stops automatically when uploading.
+  - Refreshing during an upload returns cleanly to the initial recording
+    screen without freezing.
+- **Automated checks passed:** **`171/171`** backend tests (`14/14`
+  files), frontend lint (`0` errors, same `7` existing warnings), and
+  production build (`606ms`).
+- **Deferred to Phase 5 (not manually tested in browser):**
+  - HTTP `400`, `413`, `415`, `429` (`Retry-After`), `500`, `502`,
+    `503`, and `504` upload error screens, `60s` timeout handling, and
+    malformed/unexpected `201` responses.
+- **Known limitation (future improvement):** Backend `POST /api/notes`
+  does not yet support idempotency keys, so retrying after an uncertain
+  outcome can create a second note.
 
 **Dependencies:** Tasks 1.2, 1.4, 3.3, and 3.4.
 
@@ -1136,19 +1239,89 @@ session and lifecycle states.
 
 **Files to modify:** - `client/src/pages/Listen.jsx`
 
-**Work:** - \[ \] Integrate playback claim and session credential
-handling. - \[ \] Handle available, reserved, consumed, destroyed,
-expired, and invalid states. - \[ \] Support seeking within the same
-authorized session. - \[ \] Display clear errors for rejected or expired
-sessions. - \[ \] Coordinate completion signaling with the backend
+**Work:** - \[x\] Integrate playback claim and session credential
+handling. - \[x\] Handle available, reserved, consumed, destroyed,
+expired, and invalid states. - \[x\] Support seeking within the same
+authorized session. - \[x\] Display clear errors for rejected or expired
+sessions. - \[x\] Coordinate completion signaling with the backend
 lifecycle service.
 
-**Testing/verification:** - \[ \] Test first-time recipient flow. - \[
-\] Test second independent recipient attempt. - \[ \] Test same-session
-seeking. - \[ \] Test interrupted playback and resume policy. - \[ \]
-Test consumed, destroyed, expired, and invalid note states.
+**Testing/verification:** - \[x\] Test first-time recipient flow. - \[x\]
+Test second independent recipient attempt. - \[x\] Test same-session
+seeking. - \[x\] Test interrupted playback and resume policy. *(Original
+listener resume, heartbeat renewal, blocked metadata recovery, and
+unmount stop passed manually; rapid resume races, detailed route-change
+races, and heartbeat cleanup edge checks remain pending for **Phase
+5**.)* - \[ \] Test consumed, destroyed, expired, and invalid note
+states. *(Consumed natural completion, manual `Burn Note Now`, and
+post-completion refresh → `Voice Note Unavailable` passed manually;
+sender-destroyed, expired, invalid note ID, and `429` rate-limit
+regression browser checks remain pending for **Phase 5**.)*
 
 **Dependencies:** Tasks 2.1--2.5 and 3.1.
+
+**Task 4.3 notes:**
+- Hardened `client/src/pages/Listen.jsx` only (no backend changes, no
+  new dependencies, no UI/palette redesign):
+  - Adapted the verified Task `4.1` finite-duration helper
+    (`getEffectiveDuration`) and single `requestAnimationFrame` progress
+    loop (`playbackRafRef`) keeping `serverDuration` separate from
+    browser-reported `mediaDuration`, listening to both
+    `onLoadedMetadata` and `onDurationChange`, rejecting `Infinity`/`NaN`,
+    clamping progress `0..100`, disabling seek until claimed, and
+    wrapping seeks in `try/catch`. Progress animation never triggers
+    completion.
+  - Added synchronous `isClaimingRef` and `isResumingRef` guards plus
+    route-specific `noteSessionRef` generation checks and StrictMode-safe
+    `isMountedRef` across metadata, claim, resume, heartbeat, and
+    complete flows.
+  - Keyed `<audio key={id}>` and reset all refs/state on `:id` changes
+    and unmount; captured `audioRef.current` in effect cleanup.
+  - Guarded `handleAudioError()` with refs (`isCompletingRef`,
+    `completionDoneRef`, `hasClaimedRef`, `streamUrlRef`) so completion
+    teardown never overwrites `'completion_error'` or `'burned'`.
+  - Distinguished retryable metadata load errors (`'load_error'` for
+    network/`500`/`503`) and preserved `'rate_limited'` (`429`); kept
+    uncertain claim failures retryable without marking notes unavailable.
+  - Replaced `"Message Burned or Expired"` heading with neutral
+    `"Voice Note Unavailable"` copy (never reveals claim ownership).
+  - Resolved all `6` existing `oxlint` warnings in `Listen.jsx` with
+    zero rule suppressions.
+- **Manual browser verification results (Task 4.3 complete for essential flows):**
+  - Metadata loads without claiming playback.
+  - Single claim request observed during rapid Play clicks.
+  - Smooth playback progress without jumping.
+  - Pause, resume, forward and backward seeking confirmed.
+  - Successful heartbeat renewal confirmed.
+  - Second listener rejected with neutral `Voice Note Unavailable`
+    messaging.
+  - Original listener can resume and finish playback.
+  - Natural completion returns HTTP `200`.
+  - Blocked metadata API request displays `Unable to Load Note`.
+  - `Try Again` recovers successfully after removing request blocking.
+  - Manual `Burn Note Now` returns HTTP `200`.
+  - Refresh after completion displays `Voice Note Unavailable`.
+  - Navigating away during playback stops audio immediately with no
+    console errors.
+- **Automated checks passed:** **`171/171`** backend tests (`14/14`
+  files, `22.57s`), frontend lint (`0` errors, `1` pre-existing warning
+  in `src/App.jsx:22`), and production build (`378ms`).
+- **Deferred to Phase 5 (unverified / not marked passed):**
+  - Rate-limit (`429`) regression in browser.
+  - Rapid resume race conditions.
+  - Detailed route-change (`/listen/idA → /listen/idB`) race
+    conditions.
+  - Heartbeat cleanup edge checks on rapid/error transitions.
+  - Browser verification of sender-destroyed, expired, and invalid note
+    ID states against the updated Task `4.3` UI.
+- **Remaining limitations:**
+  - No frontend unit or E2E test suite yet (planned for Phase `5`).
+  - Chromium `MediaRecorder` WebM seeking may be unavailable before
+    finite metadata resolves.
+  - `requestAnimationFrame` pauses in background tabs (`timeupdate`
+    fallback remains active).
+  - `1` pre-existing `oxlint` warning remains in `src/App.jsx:22`
+    (`react(purity)` on `new Date().getFullYear()`).
 
 #### Task 4.4 --- Update sender messaging and security claims
 
@@ -1159,24 +1332,102 @@ privacy/security behavior accurately.
 `client/src/components/Header.jsx` - `client/src/index.css` - Relevant
 README content.
 
-**Work:** - \[ \] Explain the recipient link and separate sender
-destruction credential. - \[ \] Explain expiry and playback behavior
-accurately. - \[ \] Remove unsupported "Encrypting & Storing Note",
+**Work:** - \[x\] Explain the recipient link and separate sender
+destruction credential. - \[x\] Explain expiry and playback behavior
+accurately. - \[x\] Remove unsupported "Encrypting & Storing Note",
 E2EE, or zero-knowledge claims unless the corresponding functionality
-has been implemented and verified. - \[ \] Keep the UI consistent with
+has been implemented and verified. - \[x\] Keep the UI consistent with
 the actual backend lifecycle.
 
-**Testing/verification:** - \[ \] Verify sender sees the correct
-recipient link and destruction credential. - \[ \] Verify no sender
-secret is embedded in the recipient link. - \[ \] Verify user-facing
+**Testing/verification:** - \[x\] Verify sender sees the correct
+recipient link and destruction credential. - \[x\] Verify no sender
+secret is embedded in the recipient link. - \[x\] Verify user-facing
 lifecycle/security statements match backend behavior.
 
 **Dependencies:** Tasks 3.1, 3.2, 3.5, and 4.2.
 
-**Phase 4 exit criteria:** - \[ \] Recording and preview resource
-handling is reliable. - \[ \] Upload progress and errors are clear. - \[
-\] Recipient UI follows backend lifecycle states. - \[ \] Sender
-messaging reflects the real security model.
+**Task 4.4 notes:**
+- Implemented sender revocation controls and accurate wording in
+  `client/src/pages/Home.jsx`, `client/src/components/Header.jsx`, and
+  `README.md` (zero backend changes, zero new dependencies, existing
+  colour palette and layout preserved):
+  - Added Option B same-tab `sessionStorage` recovery
+    (`vapormic_current_note`) storing **only** the non-secret `id` and
+    clamped `duration` (never sender/playback tokens). Validates
+    restored data strictly, reconstructs the shareable URL safely from
+    `window.location.origin`, handles missing/malformed/inaccessible
+    `sessionStorage` gracefully, and clears metadata on `Record Another`
+    and confirmed `200` revocation.
+  - Implemented inline **Revoke Voice Note** → **Cancel** / **Confirm
+    Revoke** flow using credentialed `POST /api/notes/:id/destroy` with
+    synchronous `isRevokingRef` double-click protection,
+    `AbortController`, `30s` timeout, monotonic `revokeSessionRef`
+    generation guards, safe reset/unmount cleanup, manual `Retry
+    Revoke` (no auto-retry), and disabled `Record Another` while
+    revocation is in progress.
+  - Enforced accurate response semantics: `200` (`success === true`)
+    confirms server-side revocation; `404` uses neutral wording covering
+    both unavailable notes and missing/invalid sender authorization;
+    `500` notes possible logical unavailability with pending cleanup;
+    network failures, timeouts, malformed `2xx`, and ambiguous gateway
+    errors never claim confirmed deletion; retries never promise `200`.
+  - Tightened wording across `Home.jsx` (renamed `Test Note in New Tab`
+    → `Open Link in New Tab` with preview-vs-Play note, `24-Hour TTL` →
+    `24-Hour Expiry`, `Self-Destruct` → `Removal`, disclosed browser-only
+    separate sender auth, no tab-close persistence guarantee, no
+    guaranteed immediate stream interruption, and no JS verification of
+    cookie acceptance/deletion) and `Header.jsx` (`Play-Once Burn` →
+    `Single-Listen`, `24h TTL` → `24h Expiry`).
+  - Updated `README.md` with implemented sender controls, limitations,
+    and deferred Phase `6` cross-origin `Retry-After` verification.
+- **Manual browser verification results (Task 4.4 complete for essential flows):**
+  - Sender controls appear after successful upload.
+  - Same-tab refresh restores the created screen.
+  - `sessionStorage` contains only note ID and duration, without private
+    tokens.
+  - Cancelling revocation keeps the note available.
+  - Revoking an unplayed note returns HTTP `200`.
+  - Rapid double-click produces only one destroy request.
+  - Successful revocation hides sharing controls.
+  - Revoked recipient link displays `Voice Note Unavailable`.
+  - Revocation during active recipient playback succeeds.
+  - Already-buffered audio may continue playing, but refreshing the
+    recipient page shows `Voice Note Unavailable`.
+  - Revoking an already-consumed note returns HTTP `404` with neutral
+    messaging.
+  - Offline revocation displays an uncertain-outcome warning.
+  - Manual retry after reconnecting succeeds.
+  - `Record Another` clears `sessionStorage` and refreshing does not
+    restore the previous note.
+- **Automated checks passed:** **`171/171`** backend tests (`14/14`
+  files, `22.47s`), frontend lint (`0` errors, `1` pre-existing warning
+  in `src/App.jsx:22`), production build (`395ms`), and
+  `git diff --check`.
+- **Deferred / unverified (not marked passed):**
+  - Phase `5`: HTTP `400`, `429` (`Retry-After`), `500`
+    (cleanup-pending), `502`/`504`, `503`, `30s` timeout, malformed
+    `2xx`, corrupted/inaccessible `sessionStorage` fallback, and all
+    previously deferred Phase `4` edge cases (Task `4.1` physical mic
+    disconnection/hardware failure; Task `4.2` upload HTTP error screens,
+    `60s` timeout, malformed `201`; Task `4.3` `429` regression, rapid
+    resume races, detailed route-change races, heartbeat cleanup edge
+    checks, and sender-destroyed/expired/invalid note ID UI checks).
+  - Phase `6`: cross-origin `Retry-After` header exposure
+    (`exposedHeaders`) if frontend and API are deployed on separate
+    origins, plus hosting-layer security headers and HTTPS enforcement.
+- **Future improvements (not deployment blockers):**
+  - Immediate recipient playback interruption via real-time revocation
+    notifications (e.g., SSE/WebSockets); currently, already-buffered
+    audio may keep playing until the next heartbeat/stream/complete
+    request or page refresh.
+  - Upload idempotency keys on `POST /api/notes` (deferred from Task
+    `4.2`).
+
+**Phase 4 exit criteria:** - \[x\] Recording and preview resource
+handling is reliable. - \[x\] Upload progress and errors are clear. - \[x\]
+Recipient UI follows backend lifecycle states. - \[x\] Sender messaging
+reflects the real security model. *(Essential flows verified; deferred
+edge cases and HTTP error scenarios tracked in Phases `5` and `6`.)*
 
 ### Phase 5 --- Quality assurance
 
@@ -1608,11 +1859,11 @@ after its exit criteria are met.
     -   [x] 3.3 Add rate limiting
     -   [x] 3.4 Strengthen upload validation and resource limits
     -   [x] 3.5 Secure transport and production security configuration
--   [ ] **Phase 4 --- Frontend reliability**
-    -   [ ] 4.1 Harden recording and preview behavior
-    -   [ ] 4.2 Improve upload status and error handling
-    -   [ ] 4.3 Integrate recipient UI with playback lifecycle
-    -   [ ] 4.4 Update sender messaging and security claims
+-   [x] **Phase 4 --- Frontend reliability**
+    -   [x] 4.1 Harden recording and preview behavior
+    -   [x] 4.2 Improve upload status and error handling
+    -   [x] 4.3 Integrate recipient UI with playback lifecycle
+    -   [x] 4.4 Update sender messaging and security claims
 -   [ ] **Phase 5 --- Quality assurance**
     -   [ ] 5.1 Complete backend lifecycle and validation tests
     -   [ ] 5.2 Add concurrency tests

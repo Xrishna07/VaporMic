@@ -1,7 +1,9 @@
+import fs from 'fs';
 import request from 'supertest';
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import app from '../src/server.js';
 import Note from '../src/models/Note.js';
+import { getUploadsDir } from '../src/config/paths.js';
 import { NOTE_TTL_MS } from '../src/config/noteLifecycle.js';
 import {
   SENDER_COOKIE_NAME,
@@ -173,10 +175,15 @@ describe('Separate recipient and sender capabilities (Task 3.1)', () => {
   });
 
   it('does not issue sender credentials on failed uploads (400, 415, 500)', async () => {
+    const listTempUploads = () =>
+      fs.existsSync(getUploadsDir()) ? fs.readdirSync(getUploadsDir()) : [];
+
     // 400: missing file
     const missingRes = await request(app).post('/api/notes').field('duration', '5');
     expect(missingRes.status).toBe(400);
     expect(missingRes.headers['set-cookie']).toBeUndefined();
+    expect(listTempUploads()).toHaveLength(0);
+    expect(await Note.countDocuments()).toBe(0);
 
     // 415: unsupported MIME type
     const badMimeRes = await request(app)
@@ -187,12 +194,16 @@ describe('Separate recipient and sender capabilities (Task 3.1)', () => {
       });
     expect(badMimeRes.status).toBe(415);
     expect(badMimeRes.headers['set-cookie']).toBeUndefined();
+    expect(listTempUploads()).toHaveLength(0);
+    expect(await Note.countDocuments()).toBe(0);
 
     // 500: DB persistence failure after Multer writes file
     vi.spyOn(Note.prototype, 'save').mockRejectedValueOnce(new Error('Simulated save failure'));
     const saveFailRes = await uploadSampleNote();
     expect(saveFailRes.status).toBe(500);
     expect(saveFailRes.headers['set-cookie']).toBeUndefined();
+    expect(listTempUploads()).toHaveLength(0);
+    expect(await Note.countDocuments()).toBe(0);
   });
 
   it('never leaks or overwrites sender capability on GET metadata or POST claim, and keeps sender and playback capabilities independent', async () => {

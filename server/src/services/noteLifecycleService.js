@@ -135,7 +135,7 @@ export const completePlaybackNote = async ({
         cleanupPending: true
       }
     },
-    { new: true }
+    { returnDocument: 'after' }
   );
 
   // 2. If not newly transitioned, allow cleanup-only retry for the exact owning
@@ -267,7 +267,7 @@ export const destroyNoteById = async ({
         cleanupPending: true
       }
     },
-    { new: true }
+    { returnDocument: 'after' }
   );
 
   // 2. Cleanup-only retry strictly for DESTROYED + cleanupPending: true owned by sender before hard expiry

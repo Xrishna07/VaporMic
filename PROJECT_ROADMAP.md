@@ -1433,20 +1433,45 @@ edge cases and HTTP error scenarios tracked in Phases `5` and `6`.)*
 
 #### Task 5.1 --- Complete backend lifecycle and validation tests
 
-**Files to create:** - `server/tests/noteCreation.test.js` -
-`server/tests/noteAccess.test.js` -
-`server/tests/noteDestruction.test.js` -
-`server/tests/noteExpiry.test.js` -
-`server/tests/uploadValidation.test.js`
+**Files covering Task 5.1 (existing suites reused — no redundant reorganization):**
+- `server/tests/noteRoutes.test.js` (upload/metadata/stream/Range/path safety/MIME/CORS/oversized `413`/malformed metadata `404`)
+- `server/tests/uploadValidation.test.js` (format headers, empty `400`, missing file `400`, spoofing `415`, `600s` cap, duration sanitization, read error cleanup)
+- `server/tests/noteLifecycle.test.js`, `playbackClaim.test.js`, `playbackStream.test.js`, `playbackHeartbeat.test.js`, `noteCompletion.test.js` (recipient lifecycle & playback authorization)
+- `server/tests/tokenCapabilities.test.js`, `senderDestruction.test.js` (sender capabilities, authorization & failed-upload cleanup)
+- `server/tests/noteExpiry.test.js`, `orphanRecovery.test.js`, `rateLimit.test.js`, `startup.test.js`, `securityConfig.test.js` (expiry, recovery, limits, startup/shutdown, transport config)
 
-**Work:** - \[ \] Cover note creation and metadata. - \[ \] Cover
-recipient access and playback session authorization. - \[ \] Cover
-sender destruction authorization. - \[ \] Cover expiry and physical file
-deletion. - \[ \] Cover upload validation and resource limits.
+**Work:** - \[x\] Cover note creation and metadata. - \[x\] Cover
+recipient access and playback session authorization. - \[x\] Cover
+sender destruction authorization. - \[x\] Cover expiry and physical file
+deletion. - \[x\] Cover upload validation and resource limits.
 
-**Testing/verification:** - \[ \] All backend test suites pass against
-an isolated test database and temporary storage. - \[ \] Failure paths
+**Testing/verification:** - \[x\] All backend test suites pass against
+an isolated test database and temporary storage. - \[x\] Failure paths
 and cleanup are asserted, not just successful responses.
+
+**Task 5.1 notes:**
+- Reused all `14` existing backend suites (`171` tests baseline) instead
+  of duplicating suites under placeholder filenames; extended `3`
+  existing files with zero application code changes:
+  - `server/tests/noteRoutes.test.js`: asserted `set-cookie` is absent
+    on oversized `> 25 MiB` (`413`) and unexpected-field (`400`)
+    uploads; added test verifying malformed metadata IDs on
+    `GET /api/notes/:id` return generic `404` (`Message expired or
+    destroyed`), preserving existing behavior.
+  - `server/tests/uploadValidation.test.js`: added test verifying
+    missing audio file (`400`, `'Audio file is required'`) leaves no
+    file, DB record, or sender cookie; expanded negative/non-finite
+    duration sanitization coverage to include `'-Infinity'` and `'NaN'`.
+  - `server/tests/tokenCapabilities.test.js`: added empty temp-uploads
+    and zero DB-record assertions on all failed-upload cases (`400`
+    missing file, `415` unsupported MIME, `500` DB save failure).
+- **Automated checks passed:** **`173/173`** backend tests (`14/14`
+  files, `22.85s`, up from `171/171`), frontend lint (`0` errors, `1`
+  pre-existing warning in `src/App.jsx:22`), production build
+  (`389ms`), and `git diff --check`.
+- **Isolation verified:** `vapormic_test` dropped/absent, `vapormic`
+  dev DB intact (`10` notes), `server/uploads/` intact (`10` `.webm`
+  files + `.gitkeep`), no lingering `*vapormic*` temp directories.
 
 **Dependencies:** Phases 1--4.
 
@@ -1455,31 +1480,126 @@ and cleanup are asserted, not just successful responses.
 **Files to create:** - `server/tests/concurrentPlayback.test.js` -
 `server/tests/concurrentDestruction.test.js`
 
-**Work:** - \[ \] Test simultaneous playback claims. - \[ \] Test Range
-requests from the owning session. - \[ \] Test competing destruction and
-completion requests. - \[ \] Test expiry racing with
+**Work:** - \[x\] Test simultaneous playback claims. - \[x\] Test Range
+requests from the owning session. - \[x\] Test competing destruction and
+completion requests. - \[x\] Test expiry racing with
 playback/destruction where applicable.
 
-**Testing/verification:** - \[ \] Only one independent playback session
-can claim a note. - \[ \] Same-session Range requests work. - \[ \]
-Competing lifecycle operations leave a consistent final state. - \[ \]
+**Testing/verification:** - \[x\] Only one independent playback session
+can claim a note. - \[x\] Same-session Range requests work. - \[x\]
+Competing lifecycle operations leave a consistent final state. - \[x\]
 No test produces an orphaned or prematurely deleted file.
+
+**Task 5.2 notes:**
+- Added `2` dedicated concurrency suites (`+9` tests total, zero
+  application code changes, zero bugs discovered):
+  - `server/tests/concurrentPlayback.test.js` (`4` tests): `12`
+    simultaneous claims (exact `1` winner, intact file, winner-only
+    stream), `8` parallel authorized Range requests + `2` unauthorized
+    Range probes (exact bytes, headers, non-rotated token), `4` parallel
+    Range requests + `4` heartbeats (lease renewed, unchanged token,
+    hard `expiresAt` cap), and concurrent streaming vs `/complete`
+    (Windows recoverable `EBUSY`/`EPERM` handling, recognized
+    stream-abort errors only, cleanup & resurrection checks).
+  - `server/tests/concurrentDestruction.test.js` (`5` tests): burst
+    `3` `/complete` + `3` `/destroy` (mutually exclusive winning role,
+    allowing same-role cleanup-only retries while `cleanupPending:
+    true`, `Max-Age=0` clear cookie on `200`, `404` on losing role),
+    deterministic `EACCES` unlink race (single terminal state,
+    losing-role retry rejected `404`, winning-role retry recovers),
+    3-way `claim` + `destroy` + `runExpirySweep()` on both expired and
+    unexpired `AVAILABLE` notes, and concurrent streaming vs `/destroy`
+    (honors documented in-flight/buffered stream limitation, strict
+    post-race `404`, cleanup & resurrection checks).
+- **Repeated-run verification:** `3/3` consecutive runs passed (`2/2`
+  files, `9/9` tests in `2.51s`, `2.47s`, `2.50s` — zero flakiness).
+- **Automated checks passed:** **`182/182`** backend tests (`16/16`
+  files, `25.08s`, up from `173/173` across `14` files), frontend lint
+  (`0` errors, `1` pre-existing warning in `src/App.jsx:22`), production
+  build (`386ms`), and `git diff --check`.
+- **Isolation verified:** `vapormic_test` absent, `vapormic` dev DB
+  intact (`10` notes), `server/uploads/` intact (`10` `.webm` files +
+  `.gitkeep`), `0` lingering `*vapormic*` temp directories.
 
 **Dependencies:** Tasks 2.2--2.6 and 3.2.
 
 #### Task 5.3 --- Add frontend end-to-end tests
 
-**Files/directories to create:** - `client/tests/` (add end-to-end tests
-and configuration).
+**Files/directories created:**
+- `client/playwright.config.js`
+- `client/tests/e2e/support/e2eEnv.js`
+- `client/tests/e2e/globalSetup.js`
+- `client/tests/e2e/globalTeardown.js`
+- `client/tests/e2e/coreLifecycle.spec.js` (real integration tests)
+- `client/tests/e2e/errorStates.spec.js` (mocked UI-only tests)
 
-**Work:** - \[ \] Test sender recording/upload journey. - \[ \] Test
-recipient opening and playback journey. - \[ \] Test one-time playback
-behavior. - \[ \] Test sender destruction and expiry states. - \[ \]
+**Files modified:**
+- `package.json`, `client/package.json`, `client/package-lock.json`
+- `client/vite.config.js`, `.gitignore`
+
+**Work:** - \[x\] Test sender recording/upload journey. - \[x\] Test
+recipient opening and playback journey. - \[x\] Test one-time playback
+behavior. - \[x\] Test sender destruction and expiry states. - \[x\]
 Test common error states.
 
-**Testing/verification:** - \[ \] Full sender-to-recipient journey
-passes in the test environment. - \[ \] Tests verify both visible UI
+**Testing/verification:** - \[x\] Full sender-to-recipient journey
+passes in the test environment. - \[x\] Tests verify both visible UI
 behavior and expected API interactions.
+
+**Task 5.3 notes:**
+- Installed `@playwright/test` (`devDependency` in `client/`) and pinned
+  Playwright Chromium. Configured isolated single-worker E2E runner on
+  dedicated ports `4175` (frontend) and `5055` (backend) using
+  `vapormic_e2e` and an OS temp upload directory with safety guards,
+  port-availability checks, exclusive run lock, partial-startup cleanup,
+  graceful owned-process-only teardown, and `VITE_E2E_FORCE_PROXY=1`
+  overriding `client/.env`'s `VITE_API_BASE_URL` so requests always hit
+  the isolated proxy.
+- **Real integration tests (`coreLifecycle.spec.js`, `4/4` passing,
+  `2` consecutive runs passed):**
+  - Journey A: record (fake mic), preview, upload, preview-without-claim,
+    `HttpOnly`/`SameSite=Lax`/trailing-slash cookie checks, pause,
+    second-recipient `404` rejection, resume, natural completion (`200`),
+    DB & physical file cleanup **before teardown**, reload unavailable.
+  - Journey B: same-tab refresh restore from non-secret `sessionStorage`
+    (`{ id, duration }`), cancel keeps note, revoke (`200`) hides
+    controls & clears storage, DB/file cleanup, recipient reload
+    unavailable.
+  - Journey C: `Record Another` clears `sessionStorage` and refresh
+    stays idle while the shared note stays live on server/disk.
+  - Journey D: sender revocation after recipient completes returns
+    `404` with neutral `Note Unavailable or Unauthorized` heading.
+- **Mocked UI-only tests (`errorStates.spec.js`, `6/6` passing; do not
+  verify backend behavior):**
+  - Upload HTTP `400`/`413`/`415`/`429` (`Retry-After`)/`500`/`502`/`503`/`504`,
+    network abort, malformed `201`, preserving preview.
+  - Recipient metadata `500`/`503`/`429`/`404` + `Try Again`, claim
+    `429`/`500` retryable, stream abort pause, completion `500` →
+    `Cleanup Pending` → `Retry Cleanup`.
+  - Sender revoke `400`/`429`/`500`/`502`/`503`/`504`/malformed
+    `200`/network + `Retry Revoke`, duplicate-click guard (`1` request,
+    `Record Another` disabled while revoking), neutral `404`.
+  - `sessionStorage` corrupted JSON, invalid ID, negative-duration
+    sanitization (`00:00`), and `SecurityError` fallback.
+  - True client-side route-change race (`/listen/staleNoteA →
+    /listen/freshNoteB` via `pushState` + `popstate`).
+- **Automated checks passed:** `10/10` Playwright E2E tests (`33.2s`),
+  repeat real E2E run `4/4` (`25.8s`), `182/182` backend tests (`16/16`
+  files, `25.03s`), frontend lint (`0` errors, `1` pre-existing warning
+  in `src/App.jsx:22` across `12` files), production build (`411ms`),
+  and `git diff --check`.
+- **Deferred / unverified (not marked passed):**
+  - Real wall-clock `60s` XMLHttpRequest upload timeout and `30s` revoke
+    timeout (not driven with fake clock because Playwright's clock does
+    not reliably control native XHR timers).
+  - Continuous `> 5`-minute playback heartbeat soak test and background
+    tab timer throttling.
+  - Physical microphone disconnection / hardware failure simulation.
+  - Cross-browser verification (Chrome, Edge, Brave, Firefox — **Task
+    5.4**) and Safari/mobile devices (not installed on host).
+  - Server-side `404` for an actually expired (`> 24h`) note via browser
+    UI was not separately seeded in E2E (covered thoroughly by backend
+    `noteExpiry.test.js` and `concurrentDestruction.test.js`).
 
 **Dependencies:** Tasks 4.1--4.4 and stable backend behavior from Phases
 1--3.
@@ -1488,19 +1608,345 @@ behavior and expected API interactions.
 
 **Files to modify:** - `README.md` - Relevant testing documentation.
 
-**Work:** - \[ \] Verify recording and playback in supported desktop
-browsers. - \[ \] Verify supported MediaRecorder formats. - \[ \] Verify
-seeking/Range behavior. - \[ \] Document tested browser support and
-known limitations.
+**Work:** - \[x\] Verify recording and playback in supported desktop
+browsers. - \[x\] Verify supported MediaRecorder formats. - \[x\] Verify
+seeking/Range behavior. *(Backend Range handling verified by automated
+suites; frontend seeking is conditionally restricted to finite native
+`duration` and usable `seekable` ranges — see documented seeking
+limitation below.)* - \[x\] Document tested browser support and known
+limitations.
 
-**Testing/verification:** - \[ \] Record results for each supported
-browser. - \[ \] Confirm documented support matches actual test results.
+**Testing/verification:** - \[x\] Record results for each supported
+browser. - \[x\] Confirm documented support matches actual test results.
+
+**Dependency security remediation & Mongoose 9 migration (pre-Task 5.4):**
+- **Client updates (`0` vulnerabilities — full and `--omit=dev`):**
+  - `react-router-dom` `7.18.4` → `7.18.8` (resolves high
+    `react-router` advisories `GHSA-2rq8-3rm6-2w8f` &
+    `GHSA-qhgm-jj2j-75wj`).
+  - `vite` `8.3.5` → `8.4.6` (resolves critical dev-server RCE
+    `GHSA-p4f5-76q4-ffq7`).
+  - Moved `@tailwindcss/vite` (`^4.3.3`) from `dependencies` to
+    `devDependencies`.
+- **Server Mongoose 8 → 9 migration (`0` prod vulnerabilities):**
+  - Upgraded `mongoose` `8.24.15` → **`9.14.1`** (resolves `mongodb`
+    `6.20.0` → **`7.10.1`**, clearing all `3` driver advisories:
+    `GHSA-qmhq-mh7j-xr7c`, `GHSA-77w5-j825-v4qm`,
+    `GHSA-c5cf-gf4q-92vj`, plus all `4` Mongoose `8.x` advisories:
+    `1251552`, `1251556`, `1254599`, `1255139`).
+  - **Minimum Node.js requirement:** **`>=20.19.0`** (verified locally
+    on `v22.23.2` with MongoDB server `8.2.3`; must also be enforced on
+    production hosts in Phase `6`).
+  - **Minimal compatibility edits (`7` `findOneAndUpdate` calls, zero
+    schema/API/global changes):**
+    - `server/src/services/playbackService.js` (`2` pipeline updates):
+      `{ returnDocument: 'after', updatePipeline: true }`.
+    - `server/src/services/expiryService.js` (`3` pipeline updates):
+      `{ returnDocument: 'after', updatePipeline: true }`.
+    - `server/src/services/noteLifecycleService.js` (`2` ordinary
+      updates): `{ returnDocument: 'after' }`.
+- **Remaining vulnerabilities (dev-only, deferred):**
+  - `minimatch@10.2.6` & `semver@7.8.5` (via `nodemon@3.1.14`,
+    `server` `devDependencies` only): **`3` moderate**. Not loaded by
+    `npm start`; deferred as non-blocking dev tooling.
+- **Verified after migration:** `npm audit --omit=dev` shows **`0`**
+  vulnerabilities on both `server` and `client`; `182/182` backend
+  tests (`28.00s`), `3/3` repeated concurrency runs (`9/9` each in
+  `2.75s`, `2.57s`, `2.42s`), `10/10` Playwright E2E tests (`33.1s`),
+  frontend lint (`0` errors, `1` pre-existing warning in
+  `src/App.jsx:22`), production build (`vite v8.4.6`, `311ms`),
+  `git diff --check`, and clean DB/upload/port isolation. Zero new
+  Mongoose deprecation warnings. Task `5.4` remains **pending** manual
+  browser verification.
+
+**Audio seeking compatibility fix (during Task 5.4 manual testing):**
+- **Bugs discovered:**
+  - *Bug 1 (Firefox preview):* Firefox `audio/webm;codecs=opus` preview
+    reported `duration: 16.8`, `readyState: 4`, `seekable.length: 0`;
+    assigning `audio.currentTime` was silently ignored.
+  - *Bug 2 (Brave playing Firefox WebM):* `duration: Infinity`,
+    `readyState: 1`, stuck `seeking: true` with `paused: false`, and
+    repeating `AbortError: The play() request was interrupted by a call
+    to pause()` in `Listen.jsx`.
+- **Fixes implemented (zero new deps, zero backend changes, no
+  transcoding/FFmpeg/WebM metadata repair):**
+  - `client/src/pages/Home.jsx` & `client/src/pages/Listen.jsx`: added
+    `getSeekableIntervals()`, `findValidSeekTime()`, and
+    `hasUsableSeekableRange()` scanning **all** `TimeRanges` intervals
+    (never assuming index `0` only); kept seekability synchronized with
+    media events; disabled seek bar with concise neutral copy when no
+    usable range exists; guarded pending `play()` promises against stale
+    results, rapid clicks, route changes, and unmounts; suppressed
+    expected `AbortError` only on intentional interruption while keeping
+    unexpected errors visible and recoverable.
+  - `client/src/pages/Listen.jsx`: synced `onSeeking`, `onSeeked`,
+    `onPlaying`, and `onPause` events (ignoring stale events on
+    terminal/completion/unavailable states); added bounded `~6s`
+    stalled-seek watchdog that pauses playback, stops heartbeat and
+    `rAF`, and surfaces **Restart from Beginning** (reloading within
+    the **existing** claimed session after heartbeat validation — no
+    new `/claim`, no accidental `/complete`, no expired-lease revival);
+    kept heartbeat active during brief normal buffering; cleaned up
+    watchdog on seeked, route change, completion, error, and unmount.
+  - `client/tests/e2e/support/e2eEnv.js`: added `--bypass-lock` on the
+    isolated E2E Vite server (`4175`) so E2E runs cleanly alongside an
+    active dev server (`5173`) under Vite `8.4.6`'s command lock.
+  - `client/tests/e2e/mediaSeeking.spec.js`: added **`7`** automated
+    regression tests using simulated media (non-seekable preview &
+    listen, multi-interval seek/gap clamping, expected `AbortError` vs.
+    genuine error, `~6s` stalled-seek watchdog + session-preserving
+    restart without second claim/complete, and watchdog cleanup on
+    client-side route change).
+- **Follow-up seeking & recovery refinement (Task 5.4 retest):**
+  - *Issues found in manual Brave retest of Firefox WebM:* pausing
+    exposed partial `seekable = [0, X]` while `audio.duration` remained
+    `Infinity` (re-enabling seek and triggering a stall); delayed
+    `seeked`/`playing` events after the watchdog wiped `seekStalled`
+    back to `false` (hiding **Restart from Beginning**); reassigning
+    the same `src` without removing it first failed to reset Brave's
+    stalled demuxer pipeline.
+  - *Refinements implemented (zero new deps, zero backend changes):*
+    - `Home.jsx` & `Listen.jsx`: `hasUsableSeekableRange()` and
+      `findValidSeekTime()` now require a **finite positive native
+      `audio.duration`** in addition to usable `TimeRanges` intervals.
+      (`getEffectiveDuration()` continues using recorded/server
+      duration for progress display.)
+    - `Listen.jsx`: replaced `needsStreamReloadRef` with a 3-state
+      `recoveryStateRef` (`'none' | 'required' | 'in_progress'`) plus
+      a bounded `10s` `recoveryPlayTimeoutRef`. Delayed media events
+      cannot clear `'required'`, re-enable seeking, restart heartbeat,
+      or flip status to `'playing'`; **Restart from Beginning** stays
+      visible until recovery succeeds or the session becomes
+      unavailable; both normal **Play** and **Restart from Beginning**
+      validate via heartbeat, reset the pipeline (`pause →
+      removeAttribute('src') → load() → src → load()`), keep recovery
+      active on failure, and clear it only once playback resumes.
+    - `client/tests/e2e/mediaSeeking.spec.js`: expanded to **`11`**
+      simulated-media tests (`+4`: `Infinity`-duration partial-seekable
+      after pause, delayed `seeked`/`playing` after watchdog + normal
+      Play recovery sequence, failed recovery retaining retry button,
+      and expired/revoked `404` session during recovery).
+- **Automated verification after refinement:** `182/182` backend tests
+  (`28.30s`), **`21/21` Playwright E2E tests** (`4` real + `6` mocked
+  UI + `11` simulated-media seeking regressions, `1.2m`), frontend
+  lint (`0` errors, `1` pre-existing warning in `src/App.jsx:22` across
+  `13` files), production build (`363ms`), `git diff --check`, and
+  clean isolation.
+- **Ordinary playback stall mitigation (Task 5.4 Brave background-resume retest):**
+  - *Confirmed container evidence (`note-1798642245646-ZFG1du.webm`,
+    `customId: 9FWqbdokIK`, untouched):* Firefox's `QTMuxingAppLibWebM-0.0.1`
+    produced an unfinalized streaming WebM (`Segment` size
+    `01ffffffffffffff`, empty `SeekHead`, absent `Cues`, `Duration:
+    0.0`). In Brave, pausing + switching away for `~15s` + resuming
+    left `duration: Infinity`, `paused: false`, `seeking: false`,
+    `readyState: 4`, and `currentTime` frozen at `12.293792`.
+  - *Mitigation implemented (`client/src/pages/Listen.jsx` — zero new
+    deps, zero backend changes):* added monotonic `performance.now()`
+    playback-progress monitoring (`1_000ms` check, `5_000ms` continuous
+    no-progress threshold, `2_500ms` timer-gap reset) while
+    `document.visibilityState === 'visible'`, `status === 'playing'`,
+    `recoveryStateRef === 'none'`, `!paused`, `!seeking`, `!ended`, and
+    `readyState >= 3`. Resets on progress, visibility changes, buffering
+    (`onWaiting`/`onStalled`), seeking, pause, completion, route
+    changes, errors, and unmount; never treats client/server duration
+    as natural completion. On stall, reuses `enterRecoveryRequired()`
+    (cancels heartbeat & `rAF`, locks recovery state, shows clear
+    restart-from-beginning notice, requires explicit user action via
+    **Play** or **Restart from Beginning**).
+  - *Regression tests (`client/tests/e2e/mediaSeeking.spec.js`):*
+    expanded to **`16`** simulated-media tests (`+5`: frozen
+    `readyState: 4` stall with explicit `clearInterval` heartbeat
+    cancellation check + restart recovery, normal `readyState: 2`
+    buffering ignored, advancing playback & pause ignored, hidden tab &
+    delayed timer gap reset, and natural `ended` + route-change
+    `1_000ms` interval cleanup check).
+  - *Latest verification:* `182/182` backend tests (`27.96s`),
+    **`26/26` Playwright E2E tests** (`4` real + `6` mocked UI + `16`
+    simulated-media regressions, `1.7m`), frontend lint (`0` errors,
+    `1` pre-existing warning in `src/App.jsx:22` across `13` files),
+    production build (`297ms`), `git diff --check`, and clean
+    isolation.
+- **Remaining uncertainty & deferred improvements:** The underlying
+  Firefox unfinalized WebM container / Brave post-backgrounding
+  audio-sink stall is **mitigated, not eliminated**; we have not tested
+  whether finalized WebM files avoid the same Brave background-resume
+  freeze. Container normalization (`ffmpeg -c copy` remux or EBML
+  metadata repair) remains a deferred future enhancement. Simulated
+  media tests do **not** replace real browser verification.
+- **Firefox initial recording audio loss mitigation (Task 5.4):**
+  - *Confirmed Chrome vs. Firefox observations:* Chrome captures
+    immediate speech without noticeable loss. Firefox loses roughly the
+    first `1–2s` of speech when speaking immediately; the missing speech
+    is absent in **both** Firefox local preview **and** Chrome recipient
+    playback of that Firefox recording (waiting `~1–2s` before speaking
+    mitigates it), indicating recording-side initialization rather than
+    preview playback clipping.
+  - *Startup weakness identified:* `Home.jsx` previously switched UI
+    to `'recording'` and started the timer synchronously right after
+    `mediaRecorder.start(200)` without attaching `onstart` or waiting
+    for the first audio chunk; the waveform visualizer also exited on
+    frame `1` because `updateVisualizer()` ran before `start(200)`
+    while `mediaRecorder.state` was still `'inactive'`.
+  - *Mitigation implemented (`client/src/pages/Home.jsx` — zero new
+    deps, zero backend/constraint changes, zero fixed cross-browser
+    delay):*
+    - Attaches `onstart`, `ondataavailable`, `onerror`, and `onstop`
+      before `mediaRecorder.start(200)`.
+    - Keeps UI in `'starting'` (**"Preparing microphone..."** +
+      **Cancel** button) until **both** `MediaRecorder.onstart` and the
+      first **non-empty** `ondataavailable` chunk arrive (in either
+      order), preserving chunk `#1` and supporting silent recordings.
+    - Prevents duplicate readiness transitions; switches UI to
+      **"Recording — Speak now"** only when ready.
+    - Bounded `4_000ms` readiness timeout stops the recorder, releases
+      microphone tracks, clears chunks, and displays a recoverable
+      error (never falsely enters `'recording'`).
+    - Keeps actual capture duration (`recorderCaptureStartedAtRef`, set
+      on `onstart`) separate from UI timer start for uploaded duration
+      and `600s` auto-stop enforcement.
+    - Fixed waveform visualizer ordering so it starts after
+      `mediaRecorder.state === 'recording'`.
+  - *Regression tests (`client/tests/e2e/recordingStart.spec.js`):*
+    **`6`** simulated-`MediaRecorder` tests covering both event orders,
+    chunk `#1` preservation, empty chunks ignored, duplicate events,
+    `4s` timeout cleanup, cancellation + late callbacks ignored,
+    unmount cleanup, and `600s` capture-duration enforcement.
+  - *Latest automated verification:* `182/182` backend tests (`24.73s`),
+    **`39/39` Playwright E2E tests** (`4` real + `6` mocked UI + `16`
+    simulated-media seeking/recovery/stall + `13` simulated-
+    `MediaRecorder` readiness/warmup, `1.9m`), frontend lint (`0` errors,
+    `1` pre-existing warning in `src/App.jsx:22` across `14` files),
+    production build (`271ms`), `git diff --check`, and clean
+    isolation.
+  - *Experimentally validated Firefox microphone warmup mitigation
+    (Task 5.4 follow-up):*
+    - *Controlled Firefox DevTools experiment results* (existing
+      `echoCancellation`/`noiseSuppression`/`autoGainControl` constraints
+      and `onstart` + first non-empty chunk readiness kept unchanged):
+      - `0ms` pre-recording warmup: first two spoken numbers missing.
+      - `500ms` pre-recording warmup: first spoken number missing.
+      - `1000ms` pre-recording warmup: all spoken numbers captured
+        correctly.
+      - Repeated `1000ms` experiment: all spoken numbers captured
+        correctly again.
+      - Chrome did not exhibit the original initial speech loss.
+    - *Implementation decision (`client/src/pages/Home.jsx` — zero new
+      deps, zero backend/constraint/MIME changes):*
+      - Added `FIREFOX_MIC_WARMUP_MS = 1_000` and narrowly scoped
+        `isFirefoxBrowser()` (`/Firefox\/\d+/i` excluding `Seamonkey/`).
+      - Runs the `1_000ms` preparation period **after** `getUserMedia()`
+        resolves and **before** `MediaRecorder.start()`, with
+        `track.onended` attached before warmup so disconnects during
+        warmup are handled cleanly.
+      - Preserves Chrome, Brave, Edge, and other browsers with **no**
+        additional fixed delay.
+      - Keeps UI in `"Preparing microphone..."` with **Cancel** enabled
+        throughout warmup; starts the `4_000ms` readiness timeout and
+        `onstart` + first non-empty chunk gate only **after** warmup
+        completes; excludes warmup time from recorded duration, uploaded
+        duration, and the `600s` capture limit; preserves chunk `#1` and
+        waveform initialization timing.
+      - Tracks warmup timer and cancellation callback via
+        `micWarmupTimeoutRef` and `micWarmupCancelRef` cleared in
+        `releaseVisualizerAndTimer()`, so cancellation, unmount, track
+        termination, and session invalidation clear pending timers,
+        release tracks, and block delayed warmup callbacks from starting
+        a cancelled recording.
+    - *Added regression tests (`client/tests/e2e/recordingStart.spec.js`,
+      `6` → `13` tests):* Chromium receives no `1000ms` delay; Firefox
+      waits `1000ms` before `MediaRecorder.start()` and registers the
+      `4000ms` readiness timeout only after warmup (still withholding
+      `"Speak now"` until `onstart` + chunk `#1`); cancellation, unmount,
+      and track termination during warmup clear timers, release tracks,
+      and block delayed callbacks; warmup time is excluded from
+      displayed preview duration, uploaded `FormData` `duration`, and
+      the `600s` capture limit.
+    - *Limitations:* This is an **experimentally supported mitigation**
+      for the tested Firefox environment (`142.0.1` on Windows), **not**
+      a universal guarantee across every Firefox version, microphone, or
+      operating system. The exact underlying OS, driver, or browser
+      audio-processing cause remains unconfirmed. Simulated
+      `MediaRecorder` tests do not substitute for real manual browser
+      verification.
+  - *User-reported manual browser verification results (distinct from automated tests; no screenshots, exact request timestamps, or independent DB audits claimed):*
+    - Firefox `1000ms` microphone warmup eliminated the observed initial
+      audio loss when speaking immediately after `"Recording — Speak
+      now"`.
+    - Chrome recording starts quickly without an additional fixed warmup
+      and has no observed initial audio loss.
+    - Firefox cancellation during microphone preparation works
+      correctly.
+    - Latest Brave background-resume test passed.
+    - Brave-to-Edge and Edge-to-Chrome recording and playback journeys
+      passed.
+    - Continuous playback of approximately `5` minutes `30` seconds
+      succeeded, including expected heartbeat requests, natural
+      completion, and subsequent note unavailability.
+  - *Manual desktop matrix summary (user-reported; Safari & mobile unverified):*
+    - **Chrome (`159.x`):** Immediate recording start (no extra warmup),
+      no initial audio loss, preview, upload, and playback passed;
+      seeking is conditional (see limitation below).
+    - **Brave (`159.x`):** Recording/playback (Brave → Edge) and latest
+      background-resume test passed; seeking is conditional; earlier
+      intermittent background-resume freeze mitigated via progress-stall
+      recovery (not guaranteed eliminated across all recordings).
+    - **Edge (`159.x`):** Recording/playback (Brave → Edge, Edge →
+      Chrome) passed; seeking is conditional.
+    - **Firefox (`142.0.1`):** `1000ms` warmup removed observed initial
+      speech loss, cancel-during-preparation passed; local preview
+      seeking gracefully disabled when `seekable.length === 0`.
+  - *Known limitations & deferred improvements (preserved across phases):*
+    - **Conditional seeking regression (Chrome, Brave, Edge — preview &
+      recipient):** Stricter `hasFiniteNativeDuration()` safeguards
+      added during Task `5.4` prevent the Brave-on-Firefox-WebM seek
+      stall, but disable seeking during most of playback on unfinalized
+      WebMs where `audio.duration === Infinity` (unlocking toward the
+      end once the browser resolves finite duration). Relaxing this
+      check without container metadata would reintroduce the confirmed
+      Brave-on-Firefox-WebM stall.
+    - **WebM container finalization (potential future improvement):**
+      Remuxing/finalizing WebM headers (`Duration`/`Cues`) may improve
+      seeking and playback stability, though it is not yet implemented
+      and is not guaranteed to be a universal fix across all browsers.
+    - **Local preview seeking & missing preview watchdog:** `Home.jsx`
+      currently has no seek watchdog or stall recovery banner (unlike
+      `Listen.jsx`).
+    - **Intermittent Brave playback freeze:** Progress-stall monitoring
+      and recovery are implemented and the latest manual test passed,
+      but the underlying unfinalized-WebM / browser pipeline stall is
+      mitigated rather than confirmed eliminated.
+    - **Firefox warmup mitigation limits:** Experimentally supported
+      for tested Firefox `142.0.1` on Windows; not a universal guarantee
+      across all Firefox versions, microphones, or operating systems.
+      Underlying OS/driver/APM cause remains unconfirmed.
+    - **Safari & mobile browsers:** Not installed/available on the test
+      host; compatibility remains unverified.
+    - **Background timer throttling:** Heartbeat intervals (`60s`) and
+      `rAF` progress animations may be throttled in background tabs
+      (5-minute lease provides multiple retry windows; `timeupdate`
+      remains fallback).
+    - **Previously deferred items retained:** `audio/ogg` and
+      `audio/mp4` native browser capture not separately tested manually;
+      real wall-clock `60s` XHR upload timeout and `30s` revoke timeout
+      not driven in E2E; physical microphone disconnection/hardware
+      failure untested; server-side expired-note UI check not separately
+      seeded in E2E (covered by backend suites); in-process-only
+      rate-limit counters and active-upload tracking; client-reported
+      duration / bounded 64-byte header validation; upload idempotency
+      keys; real-time revocation push; cross-origin `Retry-After`
+      `exposedHeaders` verification (Phase `6`); Node.js `>=20.19.0`
+      runtime requirement for Mongoose `9` (Phase `6`); `3` moderate
+      dev-only advisories (`minimatch@10.2.6`, `semver@7.8.5` via
+      `nodemon@3.1.14`, `server` `devDependencies`).
 
 **Dependencies:** Tasks 1.2, 2.3, and 5.1--5.3.
 
-**Phase 5 exit criteria:** - \[ \] Backend, concurrency, and end-to-end
-tests pass. - \[ \] Critical lifecycle and authorization behavior is
-covered. - \[ \] Supported browser behavior is documented.
+**Phase 5 exit criteria:** - \[x\] Backend, concurrency, and end-to-end
+tests pass. - \[x\] Critical lifecycle and authorization behavior is
+covered. - \[x\] Supported browser behavior is documented. *(Essential
+exit criteria satisfied with documented limitations; Safari/mobile,
+conditional seeking regression, and non-blocking deferred QA items
+explicitly retained above.)*
 
 ### Phase 6 --- Production readiness
 
@@ -1864,11 +2310,11 @@ after its exit criteria are met.
     -   [x] 4.2 Improve upload status and error handling
     -   [x] 4.3 Integrate recipient UI with playback lifecycle
     -   [x] 4.4 Update sender messaging and security claims
--   [ ] **Phase 5 --- Quality assurance**
-    -   [ ] 5.1 Complete backend lifecycle and validation tests
-    -   [ ] 5.2 Add concurrency tests
-    -   [ ] 5.3 Add frontend end-to-end tests
-    -   [ ] 5.4 Complete cross-browser verification and documentation
+-   [x] **Phase 5 --- Quality assurance**
+    -   [x] 5.1 Complete backend lifecycle and validation tests
+    -   [x] 5.2 Add concurrency tests
+    -   [x] 5.3 Add frontend end-to-end tests
+    -   [x] 5.4 Complete cross-browser verification and documentation
 -   [ ] **Phase 6 --- Production readiness**
     -   [ ] 6.1 Validate production configuration
     -   [ ] 6.2 Configure HTTPS and private audio delivery

@@ -183,7 +183,7 @@ const transitionOrSelectForCleanup = async (candidate, now, legacyExpiryCutoff) 
         playbackLeaseExpiresAt: null,
         cleanupPending: true
       }),
-      { new: true }
+      { returnDocument: 'after', updatePipeline: true }
     );
     return migrated ? { note: migrated, action: 'retried' } : null;
   }
@@ -203,7 +203,7 @@ const transitionOrSelectForCleanup = async (candidate, now, legacyExpiryCutoff) 
       playbackLeaseExpiresAt: null,
       cleanupPending: true
     }),
-    { new: true }
+    { returnDocument: 'after', updatePipeline: true }
   );
   if (hardExpired) {
     return { note: hardExpired, action: 'expired' };
@@ -223,7 +223,7 @@ const transitionOrSelectForCleanup = async (candidate, now, legacyExpiryCutoff) 
         playbackLeaseExpiresAt: null,
         cleanupPending: true
       }),
-      { new: true }
+      { returnDocument: 'after', updatePipeline: true }
     );
     if (abandoned) {
       return { note: abandoned, action: 'abandoned' };

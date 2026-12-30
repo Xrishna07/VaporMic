@@ -167,7 +167,7 @@ export const renewActivePlaybackLease = async ({
       ]
     },
     buildLeaseUpdateFields(now),
-    { new: true }
+    { returnDocument: 'after', updatePipeline: true }
   );
 
   return renewedNote || null;
@@ -221,7 +221,7 @@ export const claimNoteForPlayback = async ({
       reservedAt: now,
       playbackSessionHash: newTokenHash
     }),
-    { new: true }
+    { returnDocument: 'after', updatePipeline: true }
   );
 
   if (claimedNote) {

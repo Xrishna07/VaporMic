@@ -22,6 +22,12 @@ import {
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL || '';
 const MAX_DURATION_SECONDS = 600; // 10 minutes (matches server policy)
+const RECORDING_READINESS_TIMEOUT_MS = 4_000;
+// Controlled Firefox DevTools experiments showed initial speech loss at 0ms (first two
+// spoken numbers missing) and 500ms (first spoken number missing), while 1000ms captured
+// all spoken numbers consistently (2/2 runs). Chrome did not show this issue, so warmup
+// stays narrowly scoped to Firefox to preserve instant recording start on other browsers.
+const FIREFOX_MIC_WARMUP_MS = 1_000;
 const UPLOAD_TIMEOUT_MS = 60_000;
 const REVOKE_TIMEOUT_MS = 30_000;
 const CREATED_NOTE_STORAGE_KEY = 'vapormic_current_note';
@@ -244,6 +250,12 @@ const stopMediaStream = (stream) => {
   });
 };
 
+const isFirefoxBrowser = () => {
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  return /Firefox\/\d+/i.test(ua) && !/Seamonkey\/\d+/i.test(ua);
+};
+
 const getMicrophoneErrorMessage = (err) => {
   const name = err?.name || '';
   if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
@@ -274,6 +286,55 @@ const getEffectiveDuration = (audioEl, previewDuration, recordedDuration) => {
   return 0;
 };
 
+const getSeekableIntervals = (audioEl) => {
+  const seekable = audioEl?.seekable;
+  if (!seekable || !Number.isInteger(seekable.length) || seekable.length <= 0) {
+    return [];
+  }
+  const intervals = [];
+  for (let i = 0; i < seekable.length; i += 1) {
+    const start = seekable.start(i);
+    const end = seekable.end(i);
+    if (Number.isFinite(start) && Number.isFinite(end) && end > start && end > 0) {
+      intervals.push({ start: Math.max(0, start), end });
+    }
+  }
+  return intervals;
+};
+
+const hasFiniteNativeDuration = (audioEl) =>
+  Boolean(audioEl && Number.isFinite(audioEl.duration) && audioEl.duration > 0);
+
+const findValidSeekTime = (audioEl, targetTime) => {
+  if (!hasFiniteNativeDuration(audioEl) || !Number.isFinite(targetTime) || targetTime < 0) {
+    return null;
+  }
+  const intervals = getSeekableIntervals(audioEl);
+  if (intervals.length === 0) return null;
+
+  for (const interval of intervals) {
+    if (targetTime >= interval.start && targetTime <= interval.end) {
+      return targetTime;
+    }
+  }
+
+  let nearest = intervals[0].start;
+  let bestDist = Math.abs(targetTime - nearest);
+  for (const interval of intervals) {
+    for (const edge of [interval.start, interval.end]) {
+      const dist = Math.abs(targetTime - edge);
+      if (dist < bestDist) {
+        bestDist = dist;
+        nearest = edge;
+      }
+    }
+  }
+  return nearest;
+};
+
+const hasUsableSeekableRange = (audioEl) =>
+  hasFiniteNativeDuration(audioEl) && getSeekableIntervals(audioEl).length > 0;
+
 export default function Home() {
   const [initialCreatedNote] = useState(() => readStoredCreatedNote());
 
@@ -288,6 +349,7 @@ export default function Home() {
   const [isPlayingPreview, setIsPlayingPreview] = useState(false);
   const [previewProgress, setPreviewProgress] = useState(0);
   const [previewCurrentTime, setPreviewCurrentTime] = useState(0);
+  const [isPreviewSeekable, setIsPreviewSeekable] = useState(false);
   const [previewError, setPreviewError] = useState('');
   const [copied, setCopied] = useState(false);
   const [shareableUrl, setShareableUrl] = useState(
@@ -320,9 +382,15 @@ export default function Home() {
   const mediaRecorderRef = useRef(null);
   const audioChunksRef = useRef([]);
   const timerIntervalRef = useRef(null);
+  const readinessTimeoutRef = useRef(null);
+  const micWarmupTimeoutRef = useRef(null);
+  const micWarmupCancelRef = useRef(null);
   const recordingStartedAtRef = useRef(null);
+  const recorderCaptureStartedAtRef = useRef(null);
   const previewAudioRef = useRef(null);
   const previewRafRef = useRef(null);
+  const previewPlayAttemptRef = useRef(0);
+  const previewIntentionalPauseRef = useRef(false);
   const durationRef = useRef(initialCreatedNote ? initialCreatedNote.duration : 0);
   const previewDurationRef = useRef(0);
   const audioContextRef = useRef(null);
@@ -353,8 +421,29 @@ export default function Home() {
     return `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
   };
 
-  // Stop timer, visualizer, and AudioContext safely (idempotent)
+  const clearReadinessTimeout = () => {
+    if (readinessTimeoutRef.current !== null) {
+      clearTimeout(readinessTimeoutRef.current);
+      readinessTimeoutRef.current = null;
+    }
+  };
+
+  const clearMicWarmupTimeout = () => {
+    if (micWarmupTimeoutRef.current !== null) {
+      clearTimeout(micWarmupTimeoutRef.current);
+      micWarmupTimeoutRef.current = null;
+    }
+    if (micWarmupCancelRef.current) {
+      const cancel = micWarmupCancelRef.current;
+      micWarmupCancelRef.current = null;
+      cancel();
+    }
+  };
+
+  // Stop timer, warmup/readiness timeouts, visualizer, and AudioContext safely (idempotent)
   const releaseVisualizerAndTimer = () => {
+    clearMicWarmupTimeout();
+    clearReadinessTimeout();
     if (timerIntervalRef.current) {
       clearInterval(timerIntervalRef.current);
       timerIntervalRef.current = null;
@@ -364,6 +453,7 @@ export default function Home() {
       animationFrameRef.current = null;
     }
     recordingStartedAtRef.current = null;
+    recorderCaptureStartedAtRef.current = null;
     analyserRef.current = null;
     if (audioContextRef.current) {
       const ctx = audioContextRef.current;
@@ -383,6 +473,7 @@ export default function Home() {
       const recorder = mediaRecorderRef.current;
       mediaRecorderRef.current = null;
       if (recorder) {
+        recorder.onstart = null;
         recorder.ondataavailable = null;
         recorder.onstop = null;
         recorder.onerror = null;
@@ -455,6 +546,8 @@ export default function Home() {
     return () => {
       isMountedRef.current = false;
       recordingSessionRef.current += 1;
+      previewPlayAttemptRef.current += 1;
+      previewIntentionalPauseRef.current = true;
       isStartingRef.current = false;
       isStoppingRef.current = false;
       abortActiveUpload();
@@ -523,7 +616,8 @@ export default function Home() {
     const sessionId = recordingSessionRef.current;
     isStoppingRef.current = true;
 
-    const startedAt = recordingStartedAtRef.current;
+    // Keep uploaded duration aligned with actual capture start when available
+    const startedAt = recorderCaptureStartedAtRef.current || recordingStartedAtRef.current;
     const rawElapsed = startedAt
       ? Math.max(0, (Date.now() - startedAt) / 1000)
       : recordingTime;
@@ -585,6 +679,7 @@ export default function Home() {
     setStatus('starting');
 
     let acquiredStream = null;
+    let awaitingReadiness = false;
     try {
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
         throw new Error('Audio recording is not supported in this browser.');
@@ -622,11 +717,7 @@ export default function Home() {
 
       streamRef.current = stream;
 
-      const mediaRecorder = new MediaRecorder(stream, { mimeType: selectedMimeType });
-      mediaRecorderRef.current = mediaRecorder;
-      audioChunksRef.current = [];
-
-      // Handle unexpected microphone disconnect or permission revocation mid-recording
+      // Handle unexpected microphone disconnect or permission revocation during warmup or recording
       stream.getTracks().forEach((track) => {
         track.onended = () => {
           if (!isMountedRef.current || recordingSessionRef.current !== sessionId) return;
@@ -642,10 +733,155 @@ export default function Home() {
         };
       });
 
+      // Experimentally validated Firefox-only preparation period after getUserMedia resolves
+      // and before MediaRecorder.start(). Keeps UI in "Preparing microphone..." with Cancel
+      // enabled; readiness timeout and capture-duration accounting do not start until after warmup.
+      if (isFirefoxBrowser()) {
+        const warmupCompleted = await new Promise((resolve) => {
+          let settled = false;
+          const finish = (completed) => {
+            if (settled) return;
+            settled = true;
+            if (micWarmupTimeoutRef.current !== null) {
+              clearTimeout(micWarmupTimeoutRef.current);
+              micWarmupTimeoutRef.current = null;
+            }
+            if (micWarmupCancelRef.current === cancel) {
+              micWarmupCancelRef.current = null;
+            }
+            resolve(completed);
+          };
+          const cancel = () => finish(false);
+          micWarmupCancelRef.current = cancel;
+          micWarmupTimeoutRef.current = setTimeout(() => finish(true), FIREFOX_MIC_WARMUP_MS);
+        });
+
+        if (
+          !warmupCompleted ||
+          !isMountedRef.current ||
+          recordingSessionRef.current !== sessionId ||
+          isStoppingRef.current
+        ) {
+          stopMediaStream(stream);
+          if (streamRef.current === stream) {
+            streamRef.current = null;
+          }
+          return;
+        }
+      }
+
+      const mediaRecorder = new MediaRecorder(stream, { mimeType: selectedMimeType });
+      mediaRecorderRef.current = mediaRecorder;
+      audioChunksRef.current = [];
+
+      // Evidence-based readiness: stay in 'starting' ("Preparing microphone...") until
+      // BOTH MediaRecorder.onstart AND the first non-empty ondataavailable chunk arrive
+      // (in either order). Preserves every chunk including chunk #1 and supports silent audio.
+      let hasStarted = false;
+      let hasFirstChunk = false;
+      let readinessCompleted = false;
+
+      const startWaveformVisualizer = () => {
+        try {
+          const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+          if (!AudioContextClass) return;
+          const audioCtx = new AudioContextClass();
+          audioContextRef.current = audioCtx;
+          const analyser = audioCtx.createAnalyser();
+          analyser.fftSize = 64;
+          analyserRef.current = analyser;
+
+          const source = audioCtx.createMediaStreamSource(stream);
+          source.connect(analyser);
+
+          const dataArray = new Uint8Array(analyser.frequencyBinCount);
+          const updateVisualizer = () => {
+            if (
+              !isMountedRef.current ||
+              recordingSessionRef.current !== sessionId ||
+              mediaRecorder.state !== 'recording'
+            ) {
+              return;
+            }
+            analyser.getByteFrequencyData(dataArray);
+            const bars = [];
+            const step = Math.floor(dataArray.length / 12) || 1;
+            for (let i = 0; i < 12; i++) {
+              const val = dataArray[i * step] || 0;
+              const heightPercent = Math.max(12, Math.min(100, (val / 255) * 100 * 1.5));
+              bars.push(heightPercent);
+            }
+            setAudioVisualBars(bars);
+            animationFrameRef.current = requestAnimationFrame(updateVisualizer);
+          };
+          updateVisualizer();
+        } catch (audioErr) {
+          console.warn('Audio visualization unavailable:', audioErr);
+        }
+      };
+
+      const completeReadinessIfReady = () => {
+        if (
+          readinessCompleted ||
+          !hasStarted ||
+          !hasFirstChunk ||
+          !isMountedRef.current ||
+          recordingSessionRef.current !== sessionId ||
+          isStoppingRef.current
+        ) {
+          return;
+        }
+        readinessCompleted = true;
+        clearReadinessTimeout();
+        isStartingRef.current = false;
+
+        if (!recorderCaptureStartedAtRef.current) {
+          recorderCaptureStartedAtRef.current = Date.now();
+        }
+        recordingStartedAtRef.current = Date.now();
+        setStatus('recording');
+        setRecordingTime(0);
+
+        startWaveformVisualizer();
+
+        timerIntervalRef.current = setInterval(() => {
+          if (
+            !isMountedRef.current ||
+            recordingSessionRef.current !== sessionId ||
+            !recordingStartedAtRef.current
+          ) {
+            return;
+          }
+          const captureStart = recorderCaptureStartedAtRef.current || recordingStartedAtRef.current;
+          const captureElapsed = Math.floor((Date.now() - captureStart) / 1000);
+          const uiElapsed = Math.floor((Date.now() - recordingStartedAtRef.current) / 1000);
+          const clampedUi = Math.min(MAX_DURATION_SECONDS, Math.max(0, uiElapsed));
+          setRecordingTime(clampedUi);
+          if (captureElapsed >= MAX_DURATION_SECONDS) {
+            stopRecording(true);
+          }
+        }, 250);
+      };
+
+      mediaRecorder.onstart = () => {
+        if (!isMountedRef.current || recordingSessionRef.current !== sessionId || isStoppingRef.current) {
+          return;
+        }
+        if (hasStarted) return;
+        hasStarted = true;
+        recorderCaptureStartedAtRef.current = Date.now();
+        completeReadinessIfReady();
+      };
+
       mediaRecorder.ondataavailable = (event) => {
         if (!isMountedRef.current || recordingSessionRef.current !== sessionId) return;
         if (event.data && event.data.size > 0) {
+          // Always preserve every non-empty chunk, including the very first chunk
           audioChunksRef.current.push(event.data);
+          if (!hasFirstChunk) {
+            hasFirstChunk = true;
+            completeReadinessIfReady();
+          }
         }
       };
 
@@ -716,72 +952,40 @@ export default function Home() {
         setIsPlayingPreview(false);
         setPreviewProgress(0);
         setPreviewCurrentTime(0);
+        setIsPreviewSeekable(false);
         setPreviewError('');
         setStatus('preview');
       };
 
-      // Realtime Audio Waveform Visualizer (non-fatal)
-      try {
-        const AudioContextClass = window.AudioContext || window.webkitAudioContext;
-        if (AudioContextClass) {
-          const audioCtx = new AudioContextClass();
-          audioContextRef.current = audioCtx;
-          const analyser = audioCtx.createAnalyser();
-          analyser.fftSize = 64;
-          analyserRef.current = analyser;
-
-          const source = audioCtx.createMediaStreamSource(stream);
-          source.connect(analyser);
-
-          const dataArray = new Uint8Array(analyser.frequencyBinCount);
-          const updateVisualizer = () => {
-            if (
-              !isMountedRef.current ||
-              recordingSessionRef.current !== sessionId ||
-              mediaRecorder.state !== 'recording'
-            ) {
-              return;
-            }
-            analyser.getByteFrequencyData(dataArray);
-            const bars = [];
-            const step = Math.floor(dataArray.length / 12) || 1;
-            for (let i = 0; i < 12; i++) {
-              const val = dataArray[i * step] || 0;
-              const heightPercent = Math.max(12, Math.min(100, (val / 255) * 100 * 1.5));
-              bars.push(heightPercent);
-            }
-            setAudioVisualBars(bars);
-            animationFrameRef.current = requestAnimationFrame(updateVisualizer);
-          };
-          updateVisualizer();
-        }
-      } catch (audioErr) {
-        console.warn('Audio visualization unavailable:', audioErr);
-      }
-
-      mediaRecorder.start(200); // 200ms slice chunks
-      recordingStartedAtRef.current = Date.now();
-      setStatus('recording');
-      setRecordingTime(0);
-
-      timerIntervalRef.current = setInterval(() => {
+      // Attach all handlers above BEFORE calling start(). Keep status 'starting' until
+      // readiness completes; bounded timeout prevents stalling forever without falsely recording.
+      awaitingReadiness = true;
+      clearReadinessTimeout();
+      readinessTimeoutRef.current = setTimeout(() => {
+        readinessTimeoutRef.current = null;
         if (
+          readinessCompleted ||
           !isMountedRef.current ||
           recordingSessionRef.current !== sessionId ||
-          !recordingStartedAtRef.current
+          isStoppingRef.current
         ) {
           return;
         }
-        const elapsedSeconds = Math.floor(
-          (Date.now() - recordingStartedAtRef.current) / 1000
+        recordingSessionRef.current += 1;
+        isStartingRef.current = false;
+        isStoppingRef.current = false;
+        releaseRecordingResources({ stopRecorder: true, clearChunks: true });
+        setAudioBlob(null);
+        setAudioUrl(null);
+        setErrorMsg(
+          'Microphone did not become ready in time. Please check your microphone and try recording again.'
         );
-        const clamped = Math.min(MAX_DURATION_SECONDS, elapsedSeconds);
-        setRecordingTime(clamped);
-        if (elapsedSeconds >= MAX_DURATION_SECONDS) {
-          stopRecording(true);
-        }
-      }, 250);
+        setStatus('idle');
+      }, RECORDING_READINESS_TIMEOUT_MS);
+
+      mediaRecorder.start(200); // 200ms slice chunks
     } catch (err) {
+      awaitingReadiness = false;
       if (acquiredStream && recordingSessionRef.current === sessionId) {
         stopMediaStream(acquiredStream);
         if (streamRef.current === acquiredStream) {
@@ -796,7 +1000,7 @@ export default function Home() {
       setErrorMsg(getMicrophoneErrorMessage(err));
       setStatus('idle');
     } finally {
-      if (recordingSessionRef.current === sessionId) {
+      if (recordingSessionRef.current === sessionId && !awaitingReadiness) {
         isStartingRef.current = false;
       }
     }
@@ -810,6 +1014,8 @@ export default function Home() {
     abortActiveUpload();
     abortActiveRevoke();
     clearStoredCreatedNote();
+    previewPlayAttemptRef.current += 1;
+    previewIntentionalPauseRef.current = true;
     stopPreviewRaf();
     releaseRecordingResources({ stopRecorder: true, clearChunks: true });
     if (previewAudioRef.current) {
@@ -825,6 +1031,7 @@ export default function Home() {
     setIsPlayingPreview(false);
     setPreviewProgress(0);
     setPreviewCurrentTime(0);
+    setIsPreviewSeekable(false);
     setPreviewError('');
     setCopied(false);
     setNoteId('');
@@ -840,37 +1047,76 @@ export default function Home() {
     setStatus('idle');
   };
 
+  const syncPreviewSeekability = () => {
+    const audio = previewAudioRef.current;
+    if (!audio) {
+      setIsPreviewSeekable(false);
+      return false;
+    }
+    const seekable = hasUsableSeekableRange(audio);
+    setIsPreviewSeekable(seekable);
+    return seekable;
+  };
+
   // Preview Playback Controls
   const togglePreviewPlay = () => {
     const audio = previewAudioRef.current;
     if (!audio) return;
     setPreviewError('');
     if (isPlayingPreview) {
+      previewPlayAttemptRef.current += 1;
+      previewIntentionalPauseRef.current = true;
       stopPreviewRaf();
       audio.pause();
       setIsPlayingPreview(false);
       syncPreviewProgress();
+      syncPreviewSeekability();
     } else {
+      previewIntentionalPauseRef.current = false;
+      const attemptId = ++previewPlayAttemptRef.current;
+
       if (audio.ended || previewProgress >= 100) {
-        try {
-          audio.currentTime = 0;
-        } catch {
-          // Ignore if browser rejects seek before metadata resolves
+        const replayStart = findValidSeekTime(audio, 0);
+        if (replayStart !== null) {
+          try {
+            audio.currentTime = replayStart;
+          } catch {
+            // Ignore if browser rejects seek before metadata resolves
+          }
+        } else {
+          try {
+            audio.load();
+          } catch {
+            // Ignore load reset error on detached element
+          }
         }
         setPreviewCurrentTime(0);
         setPreviewProgress(0);
       }
+
       audio.play().then(() => {
-        if (isMountedRef.current) {
-          setIsPlayingPreview(true);
+        if (
+          !isMountedRef.current ||
+          previewPlayAttemptRef.current !== attemptId
+        ) {
+          return;
         }
+        setIsPlayingPreview(true);
+        syncPreviewSeekability();
       }).catch((e) => {
-        console.error('Preview playback failed:', e);
-        if (isMountedRef.current) {
-          stopPreviewRaf();
-          setIsPlayingPreview(false);
-          setPreviewError('Unable to play this preview recording. Please re-record and try again.');
+        if (
+          !isMountedRef.current ||
+          previewPlayAttemptRef.current !== attemptId
+        ) {
+          return;
         }
+        if (e?.name === 'AbortError' && previewIntentionalPauseRef.current) {
+          return;
+        }
+        console.error('Preview playback failed:', e);
+        stopPreviewRaf();
+        setIsPlayingPreview(false);
+        setPreviewError('Unable to play this preview recording. Please re-record and try again.');
       });
     }
   };
@@ -884,14 +1130,37 @@ export default function Home() {
       previewDurationRef.current = audio.duration;
       setPreviewDuration(audio.duration);
     }
+    syncPreviewSeekability();
     syncPreviewProgress();
   };
 
   const handleAudioTimeUpdate = () => {
+    syncPreviewSeekability();
+    syncPreviewProgress();
+  };
+
+  const handlePreviewSeekabilityEvent = () => {
+    syncPreviewSeekability();
+  };
+
+  const handlePreviewPlaying = () => {
+    if (!isMountedRef.current) return;
+    setIsPlayingPreview(true);
+    syncPreviewSeekability();
+    syncPreviewProgress();
+  };
+
+  const handlePreviewPause = () => {
+    if (!isMountedRef.current) return;
+    stopPreviewRaf();
+    setIsPlayingPreview(false);
+    syncPreviewSeekability();
     syncPreviewProgress();
   };
 
   const handleAudioEnded = () => {
+    previewPlayAttemptRef.current += 1;
+    previewIntentionalPauseRef.current = true;
     stopPreviewRaf();
     setIsPlayingPreview(false);
     const total = getEffectiveDuration(
@@ -906,8 +1175,10 @@ export default function Home() {
   };
 
   const handlePreviewError = () => {
+    previewPlayAttemptRef.current += 1;
     stopPreviewRaf();
     setIsPlayingPreview(false);
+    setIsPreviewSeekable(false);
     setPreviewError('Unable to play this preview recording. Please re-record and try again.');
   };
 
@@ -916,21 +1187,28 @@ export default function Home() {
     const audio = previewAudioRef.current;
     if (!audio || !Number.isFinite(rawSeek)) return;
 
-    const clampedPercent = Math.max(0, Math.min(100, rawSeek));
     const total = getEffectiveDuration(audio, previewDurationRef.current, durationRef.current);
     if (total <= 0) return;
 
-    const targetTime = Math.max(0, Math.min(total, (clampedPercent / 100) * total));
+    const clampedPercent = Math.max(0, Math.min(100, rawSeek));
+    const requestedTime = Math.max(0, Math.min(total, (clampedPercent / 100) * total));
+    const validTarget = findValidSeekTime(audio, requestedTime);
+    if (validTarget === null) {
+      setIsPreviewSeekable(false);
+      return;
+    }
+
     try {
-      audio.currentTime = targetTime;
+      audio.currentTime = validTarget;
       setPreviewError('');
       const actualTime =
         Number.isFinite(audio.currentTime) && audio.currentTime >= 0
           ? Math.min(audio.currentTime, total)
-          : targetTime;
+          : validTarget;
       setPreviewCurrentTime(actualTime);
       setPreviewProgress(Math.max(0, Math.min(100, (actualTime / total) * 100)));
     } catch {
+      setIsPreviewSeekable(hasUsableSeekableRange(audio));
       setPreviewError('Seeking is not available until audio metadata finishes loading.');
     }
   };
@@ -960,6 +1238,8 @@ export default function Home() {
     }
 
     // Pause preview playback and stop its animation loop before uploading
+    previewPlayAttemptRef.current += 1;
+    previewIntentionalPauseRef.current = true;
     stopPreviewRaf();
     if (previewAudioRef.current) {
       previewAudioRef.current.pause();
@@ -1306,14 +1586,28 @@ export default function Home() {
                 onClick={startRecording}
                 disabled={status === 'starting'}
                 className="relative w-28 h-28 sm:w-32 sm:h-32 rounded-full bg-gradient-to-b from-rose-500 to-rose-700 text-white flex flex-col items-center justify-center shadow-xl shadow-rose-950/70 hover:scale-105 active:scale-95 transition-all duration-200 focus:outline-none focus:ring-4 focus:ring-rose-500/40 cursor-pointer disabled:opacity-70 disabled:cursor-not-allowed disabled:hover:scale-100"
-                title={status === 'starting' ? 'Requesting microphone access...' : 'Tap to record voice note'}
+                title={status === 'starting' ? 'Preparing microphone...' : 'Tap to record voice note'}
               >
                 <Mic className="w-10 h-10 sm:w-12 sm:h-12" />
                 <span className="text-[11px] font-semibold tracking-wider uppercase mt-1 text-rose-100">
-                  {status === 'starting' ? 'Starting...' : 'Record'}
+                  {status === 'starting' ? 'Preparing...' : 'Record'}
                 </span>
               </button>
             </div>
+
+            {status === 'starting' && (
+              <div className="mb-4 flex flex-col items-center gap-2">
+                <p className="text-xs text-amber-300 font-medium">
+                  Preparing microphone...
+                </p>
+                <button
+                  onClick={handleReset}
+                  className="px-3.5 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-xs font-medium border border-zinc-700/60 transition-all cursor-pointer"
+                >
+                  Cancel
+                </button>
+              </div>
+            )}
 
             <h2 className="text-xl sm:text-2xl font-bold text-white tracking-tight">
               Ready to record your note?
@@ -1374,7 +1668,7 @@ export default function Home() {
               <span className="w-2 h-2 rounded-full bg-rose-500 animate-ping"></span>
               {status === 'stopping'
                 ? 'Finalizing recording...'
-                : 'Recording audio via microphone...'}
+                : 'Recording — Speak now'}
             </p>
 
             {/* Stop Button */}
@@ -1420,6 +1714,11 @@ export default function Home() {
                 src={audioUrl}
                 onLoadedMetadata={handlePreviewMetadataOrDuration}
                 onDurationChange={handlePreviewMetadataOrDuration}
+                onCanPlay={handlePreviewSeekabilityEvent}
+                onProgress={handlePreviewSeekabilityEvent}
+                onSeeked={handlePreviewSeekabilityEvent}
+                onPlaying={handlePreviewPlaying}
+                onPause={handlePreviewPause}
                 onTimeUpdate={handleAudioTimeUpdate}
                 onEnded={handleAudioEnded}
                 onError={handlePreviewError}
@@ -1453,11 +1752,18 @@ export default function Home() {
                     max="100"
                     step="0.1"
                     value={previewProgress}
+                    disabled={!isPreviewSeekable}
                     onChange={handleSeek}
-                    className="w-full h-2 bg-zinc-800 rounded-lg appearance-none cursor-pointer accent-rose-500"
+                    aria-label="Preview seek bar"
+                    className="w-full h-2 bg-zinc-800 rounded-lg appearance-none cursor-pointer accent-rose-500 disabled:opacity-50 disabled:cursor-not-allowed"
                   />
                 </div>
               </div>
+              {!isPreviewSeekable && audioUrl && (
+                <p className="mt-3 text-[11px] text-zinc-400 text-left leading-relaxed">
+                  Seeking isn&apos;t available for this recording format; playback and upload still work.
+                </p>
+              )}
             </div>
 
             {/* Action Buttons */}

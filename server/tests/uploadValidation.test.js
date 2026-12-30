@@ -50,6 +50,18 @@ describe('Upload validation and container-header inspection (Task 3.4)', () => {
     expect(await Note.countDocuments()).toBe(cases.length);
   });
 
+  it('rejects upload without an audio file with HTTP 400 and leaves no file, DB record, or sender cookie', async () => {
+    const res = await request(app)
+      .post('/api/notes')
+      .field('duration', '10');
+
+    expect(res.status).toBe(400);
+    expect(res.body).toEqual({ error: 'Audio file is required' });
+    expect(res.headers['set-cookie']).toBeUndefined();
+    expect(listTempUploads()).toHaveLength(0);
+    expect(await Note.countDocuments()).toBe(0);
+  });
+
   it('rejects empty (0-byte) files with HTTP 400 and leaves no file, DB record, or sender cookie', async () => {
     const res = await request(app)
       .post('/api/notes')
@@ -186,7 +198,7 @@ describe('Upload validation and container-header inspection (Task 3.4)', () => {
     expect((await Note.findOne({ customId: exactRes.body.id })).duration).toBe(600);
 
     // Existing negative/non-finite sanitization preserved
-    for (const badDuration of ['-5', 'Infinity', 'not-a-number']) {
+    for (const badDuration of ['-5', 'Infinity', '-Infinity', 'NaN', 'not-a-number']) {
       const sanRes = await request(app)
         .post('/api/notes')
         .attach('audio', makeSyntheticWebmBuffer(), {

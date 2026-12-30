@@ -870,7 +870,7 @@ describe('Request, stream, and file-operation error handling (Task 1.4)', () => 
               } catch {
                 // leave empty
               }
-              resolve({ status: res.statusCode, body: json });
+              resolve({ status: res.statusCode, headers: res.headers, body: json });
             });
           }
         );
@@ -899,6 +899,7 @@ describe('Request, stream, and file-operation error handling (Task 1.4)', () => 
 
       expect(response.status).toBe(413);
       expect(response.body.error).toMatch(/File too large/i);
+      expect(response.headers['set-cookie']).toBeUndefined();
       expect(await Note.countDocuments()).toBe(0);
       expect(listTempUploads()).toHaveLength(0);
     } finally {
@@ -916,6 +917,7 @@ describe('Request, stream, and file-operation error handling (Task 1.4)', () => 
 
     expect(res.status).toBe(400);
     expect(res.body.error).toBeTruthy();
+    expect(res.headers['set-cookie']).toBeUndefined();
     expect(await Note.countDocuments()).toBe(0);
     expect(listTempUploads()).toHaveLength(0);
   });
@@ -999,6 +1001,14 @@ describe('Request, stream, and file-operation error handling (Task 1.4)', () => 
 
     expect(res.status).toBe(400);
     expect(res.body).toEqual({ error: 'Invalid JSON payload' });
+  });
+
+  it('returns generic 404 for malformed note IDs on GET /api/notes/:id', async () => {
+    for (const badId of ['bad!', 'ab', 'a'.repeat(65), 'foo$bar']) {
+      const res = await request(app).get(`/api/notes/${encodeURIComponent(badId)}`);
+      expect(res.status).toBe(404);
+      expect(res.body).toEqual({ error: 'Message expired or destroyed' });
+    }
   });
 
   it('returns a generic 500 error without leaking internal details on unexpected errors', async () => {

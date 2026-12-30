@@ -14,6 +14,61 @@ import {
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL || '';
 const HEARTBEAT_INTERVAL_MS = 60_000;
+const SEEK_STALL_TIMEOUT_MS = 6_000;
+const RECOVERY_PLAY_TIMEOUT_MS = 10_000;
+const PROGRESS_CHECK_INTERVAL_MS = 1_000;
+const PROGRESS_STALL_TIMEOUT_MS = 5_000;
+const MAX_PROGRESS_TICK_GAP_MS = 2_500;
+const MIN_PROGRESS_EPSILON_SECONDS = 0.01;
+
+const hasFiniteNativeDuration = (audioEl) =>
+  Boolean(audioEl && Number.isFinite(audioEl.duration) && audioEl.duration > 0);
+
+const getSeekableIntervals = (audioEl) => {
+  const seekable = audioEl?.seekable;
+  if (!seekable || !Number.isInteger(seekable.length) || seekable.length <= 0) {
+    return [];
+  }
+  const intervals = [];
+  for (let i = 0; i < seekable.length; i += 1) {
+    const start = seekable.start(i);
+    const end = seekable.end(i);
+    if (Number.isFinite(start) && Number.isFinite(end) && end > start && end > 0) {
+      intervals.push({ start: Math.max(0, start), end });
+    }
+  }
+  return intervals;
+};
+
+const findValidSeekTime = (audioEl, targetTime) => {
+  if (!hasFiniteNativeDuration(audioEl) || !Number.isFinite(targetTime) || targetTime < 0) {
+    return null;
+  }
+  const intervals = getSeekableIntervals(audioEl);
+  if (intervals.length === 0) return null;
+
+  for (const interval of intervals) {
+    if (targetTime >= interval.start && targetTime <= interval.end) {
+      return targetTime;
+    }
+  }
+
+  let nearest = intervals[0].start;
+  let bestDist = Math.abs(targetTime - nearest);
+  for (const interval of intervals) {
+    for (const edge of [interval.start, interval.end]) {
+      const dist = Math.abs(targetTime - edge);
+      if (dist < bestDist) {
+        bestDist = dist;
+        nearest = edge;
+      }
+    }
+  }
+  return nearest;
+};
+
+const hasUsableSeekableRange = (audioEl) =>
+  hasFiniteNativeDuration(audioEl) && getSeekableIntervals(audioEl).length > 0;
 
 const getEffectiveDuration = (audioEl, mediaDuration, serverDuration) => {
   if (audioEl && Number.isFinite(audioEl.duration) && audioEl.duration > 0) {
@@ -46,6 +101,8 @@ export default function Listen() {
   const [serverDuration, setServerDuration] = useState(0);
   const [mediaDuration, setMediaDuration] = useState(0);
   const [progress, setProgress] = useState(0);
+  const [isSeekable, setIsSeekable] = useState(false);
+  const [seekStalled, setSeekStalled] = useState(false);
   const [isBurning, setIsBurning] = useState(false);
   const [hasClaimed, setHasClaimed] = useState(false);
   const [isClaiming, setIsClaiming] = useState(false);
@@ -66,11 +123,20 @@ export default function Listen() {
   const serverDurationRef = useRef(0);
   const mediaDurationRef = useRef(0);
   const playbackRafRef = useRef(null);
+  const seekWatchdogRef = useRef(null);
+  const recoveryPlayTimeoutRef = useRef(null);
+  const progressStallTimerRef = useRef(null);
+  const progressStallAnchorRef = useRef(null);
+  const playAttemptRef = useRef(0);
+  const intentionalPauseRef = useRef(false);
+  // 'none' | 'required' | 'in_progress'
+  const recoveryStateRef = useRef('none');
   const heartbeatTimerRef = useRef(null);
   const heartbeatInFlightRef = useRef(false);
   const heartbeatGenerationRef = useRef(0);
   const sendHeartbeatRef = useRef(null);
   const syncPlaybackProgressRef = useRef(null);
+  const enterRecoveryRequiredRef = useRef(null);
 
   useEffect(() => {
     serverDurationRef.current = serverDuration;
@@ -85,6 +151,132 @@ export default function Listen() {
       cancelAnimationFrame(playbackRafRef.current);
       playbackRafRef.current = null;
     }
+  };
+
+  const clearSeekWatchdog = () => {
+    if (seekWatchdogRef.current !== null) {
+      clearTimeout(seekWatchdogRef.current);
+      seekWatchdogRef.current = null;
+    }
+  };
+
+  const clearRecoveryPlayTimeout = () => {
+    if (recoveryPlayTimeoutRef.current !== null) {
+      clearTimeout(recoveryPlayTimeoutRef.current);
+      recoveryPlayTimeoutRef.current = null;
+    }
+  };
+
+  const resetProgressStallWindow = () => {
+    progressStallAnchorRef.current = null;
+  };
+
+  const stopProgressMonitor = () => {
+    if (progressStallTimerRef.current !== null) {
+      clearInterval(progressStallTimerRef.current);
+      progressStallTimerRef.current = null;
+    }
+    resetProgressStallWindow();
+  };
+
+  const isActivePlaybackSession = () =>
+    isMountedRef.current &&
+    !isCompletingRef.current &&
+    !completionDoneRef.current &&
+    hasClaimedRef.current &&
+    Boolean(streamUrlRef.current);
+
+  const enterRecoveryRequired = (message) => {
+    // Prevent duplicate recovery transitions for the same stall
+    if (recoveryStateRef.current === 'required') return;
+    clearSeekWatchdog();
+    clearRecoveryPlayTimeout();
+    stopProgressMonitor();
+    intentionalPauseRef.current = true;
+    playAttemptRef.current += 1;
+    recoveryStateRef.current = 'required';
+    stopHeartbeat();
+    stopPlaybackRaf();
+    const audio = audioRef.current;
+    if (audio) {
+      try {
+        audio.pause();
+      } catch {
+        // Ignore pause errors on stalled element
+      }
+    }
+    setSeekStalled(true);
+    setIsSeekable(false);
+    setPlaybackError(message);
+    setStatus('paused');
+  };
+
+  const completeRecoveryIfActive = () => {
+    if (recoveryStateRef.current !== 'in_progress') return;
+    recoveryStateRef.current = 'none';
+    clearRecoveryPlayTimeout();
+    clearSeekWatchdog();
+    setSeekStalled(false);
+    setPlaybackError('');
+    setStatus('playing');
+    syncSeekability();
+    syncPlaybackProgress();
+  };
+
+  const startRecoveryPlayTimeout = (sessionId, attemptId) => {
+    clearRecoveryPlayTimeout();
+    recoveryPlayTimeoutRef.current = setTimeout(() => {
+      recoveryPlayTimeoutRef.current = null;
+      if (
+        !isCurrentSession(sessionId) ||
+        !isActivePlaybackSession() ||
+        playAttemptRef.current !== attemptId ||
+        recoveryStateRef.current !== 'in_progress'
+      ) {
+        return;
+      }
+      enterRecoveryRequired(
+        'Playback restart timed out. Press Play or Restart from Beginning to try again within your session.'
+      );
+    }, RECOVERY_PLAY_TIMEOUT_MS);
+  };
+
+  const syncSeekability = () => {
+    const audio = audioRef.current;
+    if (
+      !audio ||
+      !isActivePlaybackSession() ||
+      recoveryStateRef.current === 'required'
+    ) {
+      setIsSeekable(false);
+      return false;
+    }
+    const seekable = hasUsableSeekableRange(audio);
+    setIsSeekable(seekable);
+    return seekable;
+  };
+
+  const startSeekWatchdog = (sessionId) => {
+    clearSeekWatchdog();
+    seekWatchdogRef.current = setTimeout(() => {
+      seekWatchdogRef.current = null;
+      if (
+        !isCurrentSession(sessionId) ||
+        !isActivePlaybackSession() ||
+        recoveryStateRef.current !== 'none'
+      ) {
+        return;
+      }
+      const audio = audioRef.current;
+      if (!audio || !audio.seeking) {
+        return;
+      }
+
+      // Seeking stayed stuck: pause, stop heartbeat/rAF, and lock into recovery-required state
+      enterRecoveryRequired(
+        'Seeking timed out for this audio stream. Press Play or Restart from Beginning to continue within your session.'
+      );
+    }, SEEK_STALL_TIMEOUT_MS);
   };
 
   const stopHeartbeat = () => {
@@ -161,10 +353,18 @@ export default function Listen() {
         const data = await res.json().catch(() => ({}));
         stopHeartbeat();
         stopPlaybackRaf();
+        stopProgressMonitor();
+        clearSeekWatchdog();
+        clearRecoveryPlayTimeout();
+        playAttemptRef.current += 1;
+        intentionalPauseRef.current = true;
+        recoveryStateRef.current = 'none';
         hasClaimedRef.current = false;
         streamUrlRef.current = '';
         stopAndClearAudio(audioRef.current);
         setHasClaimed(false);
+        setIsSeekable(false);
+        setSeekStalled(false);
         setErrorMessage(data.error || 'Voice note unavailable');
         setStatus('burned');
         return 'unavailable';
@@ -190,6 +390,7 @@ export default function Listen() {
   useEffect(() => {
     syncPlaybackProgressRef.current = syncPlaybackProgress;
     sendHeartbeatRef.current = sendHeartbeat;
+    enterRecoveryRequiredRef.current = enterRecoveryRequired;
   });
 
   // Step 1: Reset state on route change (:id) and fetch read-only note metadata (never claims playback)
@@ -206,8 +407,14 @@ export default function Listen() {
     isCompletingRef.current = false;
     completionDoneRef.current = false;
     heartbeatInFlightRef.current = false;
+    playAttemptRef.current += 1;
+    intentionalPauseRef.current = true;
+    recoveryStateRef.current = 'none';
     hasClaimedRef.current = false;
     streamUrlRef.current = '';
+    clearSeekWatchdog();
+    clearRecoveryPlayTimeout();
+    stopProgressMonitor();
     stopHeartbeat();
     stopPlaybackRaf();
 
@@ -220,6 +427,8 @@ export default function Listen() {
       setServerDuration(0);
       setMediaDuration(0);
       setProgress(0);
+      setIsSeekable(false);
+      setSeekStalled(false);
       setIsBurning(false);
       setHasClaimed(false);
       setIsClaiming(false);
@@ -284,10 +493,16 @@ export default function Listen() {
     return () => {
       isMountedRef.current = false;
       noteSessionRef.current += 1;
+      playAttemptRef.current += 1;
+      intentionalPauseRef.current = true;
+      recoveryStateRef.current = 'none';
       isClaimingRef.current = false;
       isResumingRef.current = false;
       isCompletingRef.current = false;
       heartbeatInFlightRef.current = false;
+      clearSeekWatchdog();
+      clearRecoveryPlayTimeout();
+      stopProgressMonitor();
       stopHeartbeat();
       stopPlaybackRaf();
       if (audioElAtSetup) {
@@ -296,9 +511,16 @@ export default function Listen() {
     };
   }, [id, verifyAttempt]);
 
-  // Keep the 5-minute lease alive during active playback (including buffered playback)
+  // Keep the 5-minute lease alive during active playback (including brief normal buffering).
+  // Never run heartbeat while locked in stalled-seek recovery ('required').
   useEffect(() => {
-    if (!hasClaimed || status !== 'playing' || isCompletingRef.current || completionDoneRef.current) {
+    if (
+      !hasClaimed ||
+      status !== 'playing' ||
+      recoveryStateRef.current === 'required' ||
+      isCompletingRef.current ||
+      completionDoneRef.current
+    ) {
       stopHeartbeat();
       return undefined;
     }
@@ -360,14 +582,117 @@ export default function Listen() {
     };
   }, [hasClaimed, status, id]);
 
+  // Monitor actual playback progress while visible and ready (readyState >= 3).
+  // Uses monotonic elapsed time and resets on timer gaps, visibility changes,
+  // buffering, seeking, pause, completion, route change, error, and unmount.
+  useEffect(() => {
+    stopProgressMonitor();
+    if (
+      !hasClaimed ||
+      status !== 'playing' ||
+      recoveryStateRef.current !== 'none' ||
+      isCompletingRef.current ||
+      completionDoneRef.current
+    ) {
+      return undefined;
+    }
+
+    const sessionId = noteSessionRef.current;
+
+    const handleVisibilityChange = () => {
+      resetProgressStallWindow();
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
+    progressStallTimerRef.current = setInterval(() => {
+      if (
+        !isCurrentSession(sessionId) ||
+        !isActivePlaybackSession() ||
+        recoveryStateRef.current !== 'none'
+      ) {
+        stopProgressMonitor();
+        return;
+      }
+
+      const audio = audioRef.current;
+      if (
+        !audio ||
+        document.visibilityState !== 'visible' ||
+        audio.paused ||
+        audio.seeking ||
+        audio.ended ||
+        audio.readyState < 3
+      ) {
+        resetProgressStallWindow();
+        return;
+      }
+
+      const nowMs = performance.now();
+      const curTime =
+        Number.isFinite(audio.currentTime) && audio.currentTime >= 0
+          ? audio.currentTime
+          : 0;
+      const anchor = progressStallAnchorRef.current;
+
+      if (!anchor) {
+        progressStallAnchorRef.current = {
+          time: curTime,
+          atMs: nowMs,
+          lastTickMs: nowMs
+        };
+        return;
+      }
+
+      // Guard against throttled/delayed timer callbacks causing false stall detections
+      if (nowMs - anchor.lastTickMs > MAX_PROGRESS_TICK_GAP_MS) {
+        progressStallAnchorRef.current = {
+          time: curTime,
+          atMs: nowMs,
+          lastTickMs: nowMs
+        };
+        return;
+      }
+
+      if (Math.abs(curTime - anchor.time) >= MIN_PROGRESS_EPSILON_SECONDS) {
+        progressStallAnchorRef.current = {
+          time: curTime,
+          atMs: nowMs,
+          lastTickMs: nowMs
+        };
+        return;
+      }
+
+      anchor.lastTickMs = nowMs;
+      if (nowMs - anchor.atMs >= PROGRESS_STALL_TIMEOUT_MS) {
+        enterRecoveryRequiredRef.current?.(
+          'Playback appears to have stalled. Press Play or Restart from Beginning to restart from the beginning within your session.'
+        );
+      }
+    }, PROGRESS_CHECK_INTERVAL_MS);
+
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      stopProgressMonitor();
+    };
+  }, [hasClaimed, status, id]);
+
   // Step 2: Complete claimed playback session via credentialed POST /complete
   const completePlayback = async () => {
     if (isCompletingRef.current || completionDoneRef.current) return;
     const sessionId = noteSessionRef.current;
     isCompletingRef.current = true;
+    playAttemptRef.current += 1;
+    intentionalPauseRef.current = true;
+    recoveryStateRef.current = 'none';
+    clearSeekWatchdog();
+    clearRecoveryPlayTimeout();
+    stopProgressMonitor();
     stopHeartbeat();
     stopPlaybackRaf();
     setIsBurning(true);
+    setIsSeekable(false);
+    setSeekStalled(false);
     setCompletionError('');
 
     // Immediately disable local playback so audio cannot be replayed while completing
@@ -464,16 +789,37 @@ export default function Listen() {
         const nextStreamUrl = `${API_BASE}/api/notes/${id}/stream`;
         hasClaimedRef.current = true;
         streamUrlRef.current = nextStreamUrl;
+        recoveryStateRef.current = 'none';
+        intentionalPauseRef.current = false;
+        const attemptId = ++playAttemptRef.current;
         audio.src = nextStreamUrl;
         setHasClaimed(true);
+        setIsSeekable(false);
+        setSeekStalled(false);
 
         try {
           await audio.play();
-          if (isCurrentSession(sessionId) && !isCompletingRef.current && !completionDoneRef.current) {
+          if (
+            isCurrentSession(sessionId) &&
+            playAttemptRef.current === attemptId &&
+            !isCompletingRef.current &&
+            !completionDoneRef.current
+          ) {
             setStatus('playing');
+            syncSeekability();
           }
         } catch (playError) {
-          if (!isCurrentSession(sessionId)) return;
+          if (
+            !isCurrentSession(sessionId) ||
+            playAttemptRef.current !== attemptId ||
+            isCompletingRef.current ||
+            completionDoneRef.current
+          ) {
+            return;
+          }
+          if (playError?.name === 'AbortError' && intentionalPauseRef.current) {
+            return;
+          }
           console.error('Audio play error:', playError);
           setPlaybackError('Playback could not start. Press Play to retry.');
           setStatus('paused');
@@ -493,12 +839,14 @@ export default function Listen() {
       return;
     }
 
-    if (audio.paused) {
+    const needsRecovery = recoveryStateRef.current === 'required' || seekStalled;
+    if (audio.paused || needsRecovery) {
       if (isResumingRef.current) return;
       isResumingRef.current = true;
       setPlaybackError('');
       try {
-        // Validate and renew the session immediately when resuming paused playback
+        // Validate and renew the EXISTING session immediately when resuming/restarting
+        // (never creates a new claim or revives an expired lease)
         const hbResult = await sendHeartbeat(sessionId);
         if (
           !isCurrentSession(sessionId) ||
@@ -508,16 +856,84 @@ export default function Listen() {
         ) {
           return;
         }
+
+        if (needsRecovery) {
+          if (hbResult !== 'ok' || !streamUrlRef.current) {
+            enterRecoveryRequired(
+              'Unable to verify your playback session right now. Press Play or Restart from Beginning to try again.'
+            );
+            return;
+          }
+
+          clearSeekWatchdog();
+          clearRecoveryPlayTimeout();
+          stopPlaybackRaf();
+          recoveryStateRef.current = 'in_progress';
+
+          // Full media pipeline reset so Chromium discards the stalled demuxer state
+          try {
+            audio.pause();
+            audio.removeAttribute('src');
+            audio.load();
+            audio.src = streamUrlRef.current;
+            audio.load();
+          } catch {
+            enterRecoveryRequired(
+              'Unable to reload this audio stream. Press Play or Restart from Beginning to try again.'
+            );
+            return;
+          }
+
+          mediaDurationRef.current = 0;
+          setMediaDuration(0);
+          setCurrentTime(0);
+          setProgress(0);
+          setIsSeekable(false);
+        }
+
+        intentionalPauseRef.current = false;
+        const attemptId = ++playAttemptRef.current;
+        if (needsRecovery) {
+          startRecoveryPlayTimeout(sessionId, attemptId);
+        }
+
         try {
           await audio.play();
-          if (isCurrentSession(sessionId) && !isCompletingRef.current && !completionDoneRef.current) {
+          if (
+            !isCurrentSession(sessionId) ||
+            playAttemptRef.current !== attemptId ||
+            isCompletingRef.current ||
+            completionDoneRef.current
+          ) {
+            return;
+          }
+          if (needsRecovery) {
+            completeRecoveryIfActive();
+          } else {
             setStatus('playing');
+            syncSeekability();
           }
         } catch (e) {
-          if (!isCurrentSession(sessionId)) return;
+          if (
+            !isCurrentSession(sessionId) ||
+            playAttemptRef.current !== attemptId ||
+            isCompletingRef.current ||
+            completionDoneRef.current
+          ) {
+            return;
+          }
+          if (e?.name === 'AbortError' && intentionalPauseRef.current) {
+            return;
+          }
           console.error('Audio play error:', e);
-          setPlaybackError('Playback could not resume. Please try again.');
-          setStatus('paused');
+          if (needsRecovery || recoveryStateRef.current === 'in_progress') {
+            enterRecoveryRequired(
+              'Unable to restart playback right now. Press Play or Restart from Beginning to try again.'
+            );
+          } else {
+            setPlaybackError('Playback could not resume. Please try again.');
+            setStatus('paused');
+          }
         }
       } finally {
         if (noteSessionRef.current === sessionId) {
@@ -526,52 +942,141 @@ export default function Listen() {
       }
     } else {
       isResumingRef.current = false;
+      playAttemptRef.current += 1;
+      intentionalPauseRef.current = true;
+      clearSeekWatchdog();
+      clearRecoveryPlayTimeout();
+      stopProgressMonitor();
       stopHeartbeat();
       stopPlaybackRaf();
       audio.pause();
       syncPlaybackProgress();
+      syncSeekability();
       setStatus('paused');
     }
+  };
+
+  // Explicit recovery button after a stalled seek (reuses existing authorized session only)
+  const handleRestartStream = async () => {
+    if (!hasClaimedRef.current || isCompletingRef.current || completionDoneRef.current) {
+      return;
+    }
+    recoveryStateRef.current = 'required';
+    await handlePlayPause();
   };
 
   // Accept browser-reported media duration ONLY when finite and positive;
   // never overwrite valid server-provided duration with Infinity or NaN.
   const handleMediaDurationUpdate = () => {
+    if (!isActivePlaybackSession() || recoveryStateRef.current === 'required') return;
     const audio = audioRef.current;
     if (!audio) return;
     if (Number.isFinite(audio.duration) && audio.duration > 0) {
       mediaDurationRef.current = audio.duration;
       setMediaDuration(audio.duration);
     }
+    if (recoveryStateRef.current === 'none') {
+      syncSeekability();
+    }
+    syncPlaybackProgress();
+  };
+
+  const handleSeekabilityEvent = () => {
+    if (!isActivePlaybackSession() || recoveryStateRef.current !== 'none') return;
+    syncSeekability();
+    const audio = audioRef.current;
+    if (audio && !audio.seeking) {
+      clearSeekWatchdog();
+    }
+  };
+
+  const handleMediaSeeking = () => {
+    if (!isActivePlaybackSession() || recoveryStateRef.current !== 'none') return;
+    resetProgressStallWindow();
+    startSeekWatchdog(noteSessionRef.current);
+  };
+
+  const handleMediaSeeked = () => {
+    if (!isActivePlaybackSession() || recoveryStateRef.current !== 'none') return;
+    clearSeekWatchdog();
+    resetProgressStallWindow();
+    setSeekStalled(false);
+    syncSeekability();
+    syncPlaybackProgress();
+  };
+
+  const handleMediaBuffering = () => {
+    if (!isActivePlaybackSession()) return;
+    resetProgressStallWindow();
+  };
+
+  const handleMediaPlaying = () => {
+    if (!isActivePlaybackSession() || recoveryStateRef.current === 'required') return;
+    if (recoveryStateRef.current === 'in_progress') {
+      completeRecoveryIfActive();
+      return;
+    }
+    clearSeekWatchdog();
+    resetProgressStallWindow();
+    setSeekStalled(false);
+    setStatus('playing');
+    syncSeekability();
+    syncPlaybackProgress();
+  };
+
+  const handleMediaPause = () => {
+    if (!isActivePlaybackSession() || recoveryStateRef.current !== 'none') return;
+    const audio = audioRef.current;
+    if (audio && audio.ended) return;
+    clearSeekWatchdog();
+    stopProgressMonitor();
+    stopHeartbeat();
+    stopPlaybackRaf();
+    setStatus('paused');
+    syncSeekability();
     syncPlaybackProgress();
   };
 
   const handleAudioError = () => {
     // Ignore errors triggered during completion teardown, unmount, or before claiming
-    if (
-      !isMountedRef.current ||
-      isCompletingRef.current ||
-      completionDoneRef.current ||
-      !hasClaimedRef.current ||
-      !streamUrlRef.current
-    ) {
+    if (!isActivePlaybackSession()) {
       return;
     }
+    if (recoveryStateRef.current === 'in_progress' || recoveryStateRef.current === 'required') {
+      enterRecoveryRequired(
+        'Unable to restart playback right now. Press Play or Restart from Beginning to try again.'
+      );
+      return;
+    }
+    clearSeekWatchdog();
+    clearRecoveryPlayTimeout();
+    stopProgressMonitor();
+    playAttemptRef.current += 1;
+    intentionalPauseRef.current = true;
     stopHeartbeat();
     stopPlaybackRaf();
     if (audioRef.current) {
       audioRef.current.pause();
     }
+    setIsSeekable(false);
     setPlaybackError('Playback was interrupted or temporarily unavailable. Please try resuming.');
     setStatus('paused');
   };
 
   const handleTimeUpdate = () => {
+    if (!isActivePlaybackSession() || recoveryStateRef.current !== 'none') return;
+    syncSeekability();
     syncPlaybackProgress();
   };
 
   // Completion is strictly triggered by the real audio ended event or manual Burn Note Now
   const handleAudioEnded = () => {
+    if (!isActivePlaybackSession() || recoveryStateRef.current !== 'none') {
+      return;
+    }
+    clearSeekWatchdog();
+    clearRecoveryPlayTimeout();
+    stopProgressMonitor();
     stopPlaybackRaf();
     const total = getEffectiveDuration(
       audioRef.current,
@@ -586,14 +1091,13 @@ export default function Listen() {
   };
 
   const handleSeek = (e) => {
-    if (!hasClaimedRef.current || isCompletingRef.current || completionDoneRef.current) {
+    if (!isActivePlaybackSession() || recoveryStateRef.current !== 'none') {
       return;
     }
     const rawSeek = parseFloat(e.target.value);
     const audio = audioRef.current;
     if (!audio || !Number.isFinite(rawSeek)) return;
 
-    const clampedPercent = Math.max(0, Math.min(100, rawSeek));
     const total = getEffectiveDuration(
       audio,
       mediaDurationRef.current,
@@ -601,17 +1105,31 @@ export default function Listen() {
     );
     if (total <= 0) return;
 
-    const targetTime = Math.max(0, Math.min(total, (clampedPercent / 100) * total));
+    const clampedPercent = Math.max(0, Math.min(100, rawSeek));
+    const requestedTime = Math.max(0, Math.min(total, (clampedPercent / 100) * total));
+    const validTarget = findValidSeekTime(audio, requestedTime);
+    if (validTarget === null) {
+      setIsSeekable(false);
+      return;
+    }
+
     try {
-      audio.currentTime = targetTime;
+      startSeekWatchdog(noteSessionRef.current);
+      audio.currentTime = validTarget;
+      setSeekStalled(false);
       setPlaybackError('');
       const actualTime =
         Number.isFinite(audio.currentTime) && audio.currentTime >= 0
           ? Math.min(audio.currentTime, total)
-          : targetTime;
+          : validTarget;
       setCurrentTime(actualTime);
       setProgress(Math.max(0, Math.min(100, (actualTime / total) * 100)));
+      if (!audio.seeking) {
+        clearSeekWatchdog();
+      }
     } catch {
+      clearSeekWatchdog();
+      setIsSeekable(hasUsableSeekableRange(audio));
       setPlaybackError('Seeking is not available until audio metadata finishes loading.');
     }
   };
@@ -790,6 +1308,14 @@ export default function Listen() {
             crossOrigin="use-credentials"
             onLoadedMetadata={handleMediaDurationUpdate}
             onDurationChange={handleMediaDurationUpdate}
+            onCanPlay={handleSeekabilityEvent}
+            onProgress={handleSeekabilityEvent}
+            onSeeking={handleMediaSeeking}
+            onSeeked={handleMediaSeeked}
+            onWaiting={handleMediaBuffering}
+            onStalled={handleMediaBuffering}
+            onPlaying={handleMediaPlaying}
+            onPause={handleMediaPause}
             onTimeUpdate={handleTimeUpdate}
             onEnded={handleAudioEnded}
             onError={handleAudioError}
@@ -872,12 +1398,29 @@ export default function Listen() {
                   max="100"
                   step="0.1"
                   value={progress}
-                  disabled={!hasClaimed || isBurning}
+                  disabled={!hasClaimed || isBurning || !isSeekable}
                   onChange={handleSeek}
+                  aria-label="Playback seek bar"
                   className="w-full h-2.5 bg-zinc-800 rounded-lg appearance-none cursor-pointer accent-rose-500 disabled:opacity-50 disabled:cursor-not-allowed"
                 />
               </div>
             </div>
+            {hasClaimed && !isSeekable && !seekStalled && (
+              <p className="mt-3 text-[11px] text-zinc-400 text-left leading-relaxed">
+                Seeking isn&apos;t available for this recording format; playback continues normally.
+              </p>
+            )}
+            {hasClaimed && seekStalled && (
+              <div className="mt-3 flex justify-center">
+                <button
+                  onClick={handleRestartStream}
+                  disabled={isBurning}
+                  className="px-4 py-2 rounded-lg bg-amber-600 hover:bg-amber-500 text-white font-semibold text-xs transition-all cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  Restart from Beginning
+                </button>
+              </div>
+            )}
           </div>
 
           {/* Footer Controls: Burn Note Now enabled only after claim, routes through /complete */}

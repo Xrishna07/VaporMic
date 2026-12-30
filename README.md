@@ -35,8 +35,8 @@
 
 - **Frontend:** React (Vite), Tailwind CSS v4, Lucide React, React Router DOM
 - **Backend:** Node.js (ESM), Express, Mongoose, Multer, Nanoid, CORS, Dotenv, `express-rate-limit`
-- **Database:** MongoDB (explicit `expiresAt` field; legacy `createdAt` TTL migrated away on startup)
-- **Testing:** Vitest + Supertest (isolated `vapormic_test` database and temp upload directory)
+- **Database:** MongoDB (explicit `expiresAt` field; legacy `createdAt` TTL migrated away on startup; Mongoose 9)
+- **Testing:** Vitest + Supertest (isolated `vapormic_test` database and temp upload directory) and Playwright (isolated `vapormic_e2e` database, ports `4175`/`5055`, and OS temp upload directory)
 
 ---
 
@@ -45,13 +45,15 @@
 ```text
 VaporMic/
 ├── client/
+│   ├── playwright.config.js        # Single-worker isolated E2E config
 │   ├── src/
 │   │   ├── components/Header.jsx
-│   │   ├── pages/Home.jsx          # Recorder (10:00 cap), preview & upload
-│   │   ├── pages/Listen.jsx        # Preview, claim-on-play, heartbeat & completion
+│   │   ├── pages/Home.jsx          # Recorder (10:00 cap), Firefox warmup, preview & upload
+│   │   ├── pages/Listen.jsx        # Preview, claim-on-play, heartbeat, recovery & completion
 │   │   ├── App.jsx
 │   │   └── main.jsx
-│   └── vite.config.js              # /api dev proxy
+│   ├── tests/e2e/                  # Playwright real, mocked UI & simulated-media specs
+│   └── vite.config.js              # /api dev proxy & E2E proxy override
 ├── server/
 │   ├── src/
 │   │   ├── config/
@@ -83,8 +85,8 @@ VaporMic/
 ## Getting Started
 
 ### Prerequisites
-- Node.js (v18+ recommended)
-- MongoDB running locally on `127.0.0.1:27017` (or set `MONGODB_URI`)
+- Node.js `>=20.19.0` (required by Mongoose 9; verified locally on `v22.23.2`)
+- MongoDB running locally on `127.0.0.1:27017` (or set `MONGODB_URI`; verified locally on `8.2.3`)
 
 ### Install Dependencies
 ```bash
@@ -112,6 +114,9 @@ npm run client
 
 # Backend tests (uses isolated vapormic_test DB and OS temp uploads dir)
 npm test
+
+# Frontend E2E & regression tests (Playwright; isolated vapormic_e2e DB, ports 4175/5055)
+npm run test:e2e
 
 # Frontend lint and production build
 npm run lint --prefix client
@@ -142,5 +147,31 @@ When `NODE_ENV=production`:
 - **Bounded upload validation:** Leading 64-byte container-header inspection blocks obvious spoofing and mismatches, but does not prove the entire file is uncorrupted, audio-only, or free of trailing data.
 - **Client-reported duration:** Reported duration is checked against `600s` server-side, but can be spoofed by a modified client; server-side media duration parsing is not implemented.
 - **Single-instance in-memory rate limits & upload tracking:** Rate-limit counters reset on restart and are not shared across multiple instances; shared public IPs (NAT/campus Wi-Fi) share buckets.
-- **Browser compatibility & timers:** Frontend recording timers may be throttled in background tabs. Cross-browser `MediaRecorder` support should be verified on target browsers.
+- **Browser compatibility & timers:** Frontend recording/heartbeat timers and `requestAnimationFrame` progress updates may be throttled in background tabs (`timeupdate` remains fallback; the 5-minute lease provides multiple heartbeat retry windows).
 - **Existing notes:** Stored notes created before Task 3.4 are not retroactively validated. Legacy notes missing `senderTokenHash` fail closed on `/destroy` and rely on playback completion or automatic 24-hour expiry.
+- **Development-only dependency advisories:** Production dependency audits (`npm audit --omit=dev`) report `0` vulnerabilities for both `server` and `client`. `server` retains `3` moderate dev-only advisories (`minimatch@10.2.6` and `semver@7.8.5` via `nodemon@3.1.14`, not loaded by `npm start`).
+
+---
+
+## Browser Compatibility & Verification Status
+
+Results below distinguish **user-reported manual testing** (performed on Windows desktop browsers; no Safari or mobile devices tested) from **automated suites**.
+
+| Browser | Status (Manual) | Observed Recording / Playback Behavior | Seeking Behavior |
+|---|---|---|---|
+| **Chrome** (desktop `159.x`) | Passed | Fast recording start (no added fixed warmup), no observed initial audio loss; Edge → Chrome playback passed. | **Conditional** — see seeking limitation below. |
+| **Brave** (desktop `159.x`) | Passed (with caveat) | Brave → Edge recording/playback and latest background-resume test passed; earlier intermittent background-resume freeze is mitigated by stall recovery, not confirmed eliminated across all recordings. | **Conditional** — see seeking limitation below. |
+| **Edge** (desktop `159.x`) | Passed | Brave → Edge and Edge → Chrome recording/playback passed. | **Conditional** — see seeking limitation below. |
+| **Firefox** (desktop `142.0.1`) | Passed (with mitigation) | `1000ms` Firefox-only microphone preparation eliminated observed initial audio loss; cancel during preparation passed. | Local preview seeking is disabled when `seekable.length === 0`; playback continues normally. |
+| **Safari & Mobile** | Unverified | Not available on the test host; compatibility is unverified. | Unverified. |
+
+**Additional manual & automated test coverage:**
+- **Manual continuous playback (user-reported):** ~5 minutes 30 seconds of continuous playback completed cleanly with expected heartbeat renewals, natural completion, and subsequent note unavailability.
+- **Automated test suites:** Backend Vitest/Supertest suites cover lifecycle, authorization, concurrency, expiry, orphan recovery, rate limits, and upload validation (`182/182` across `16` files); Playwright E2E covers `4` real integration journeys, `6` mocked UI error-state tests, `16` simulated-media seeking/recovery/stall tests, and `13` simulated-`MediaRecorder` readiness/warmup tests (`39/39`). Simulated-media tests do not substitute for real browser verification.
+
+**Audio / browser known limitations & deferred improvements:**
+- **Conditional seeking regression (Chrome, Brave, Edge):** Stricter finite-native-duration checks in `Home.jsx` and `Listen.jsx` prevent the confirmed Brave-on-Firefox-WebM seek stall, but disable seeking during most of playback on unfinalized WebMs where `audio.duration === Infinity` (unlocking toward the end once finite duration resolves). This affects both local preview and recipient playback.
+- **WebM container finalization (deferred candidate):** Finalizing/remuxing WebM headers (`Duration`/`Cues`) is a potential future improvement, not yet implemented and not guaranteed to be a universal fix across all browsers.
+- **Local preview seeking & watchdog:** `Home.jsx` currently lacks a stalled-seek watchdog and restart-recovery banner (present in `Listen.jsx`).
+- **Firefox warmup mitigation limits:** Experimentally supported on tested Firefox `142.0.1` (Windows) only; not a universal guarantee across every Firefox version, microphone, or operating system. The underlying OS, driver, or browser audio-processing cause remains unconfirmed.
+- **Other unverified/deferred items:** `audio/ogg` and `audio/mp4` browser capture not separately tested manually; real wall-clock `60s` XHR upload timeout and `30s` revoke timeout not driven in E2E; physical microphone disconnection/hardware failure untested; upload idempotency keys and real-time revocation push deferred.

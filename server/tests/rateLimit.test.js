@@ -1,15 +1,19 @@
 import fs from 'fs';
 import path from 'path';
+import http from 'http';
 import express from 'express';
 import request from 'supertest';
 import { describe, it, expect, afterEach } from 'vitest';
-import app, { parseTrustProxySetting } from '../src/server.js';
+import app, { parseTrustProxySetting, validateProductionConfig } from '../src/server.js';
 import Note from '../src/models/Note.js';
 import { getUploadsDir } from '../src/config/paths.js';
 import { NOTE_STATUS, NOTE_TTL_MS } from '../src/config/noteLifecycle.js';
 import {
+  INVALID_REAL_IP_FALLBACK_KEY,
   RATE_LIMIT_POLICIES,
   createRateLimiter,
+  parseClientIpSource,
+  resolveRateLimitKey,
   resetRateLimiters
 } from '../src/middleware/rateLimit.js';
 import { makeSyntheticWebmBuffer } from './helpers/audioFixtures.js';
@@ -244,5 +248,241 @@ describe('Rate limiting middleware and route integration (Task 3.3)', () => {
     await new Promise((resolve) => setTimeout(resolve, 120));
 
     expect((await request(testApp).get('/short')).status).toBe(200);
+  });
+
+  it('validates CLIENT_IP_SOURCE and rejects x-real-ip outside production or without positive TRUST_PROXY', () => {
+    expect(parseClientIpSource(undefined)).toBe('express');
+    expect(parseClientIpSource(null)).toBe('express');
+    expect(parseClientIpSource('')).toBe('express');
+    expect(parseClientIpSource('express')).toBe('express');
+    expect(parseClientIpSource('EXPRESS')).toBe('express');
+    expect(parseClientIpSource('x-real-ip')).toBe('x-real-ip');
+    expect(parseClientIpSource(' X-REAL-IP ')).toBe('x-real-ip');
+
+    for (const invalid of ['xff', 'forwarded', 'cf-connecting-ip', 'true', '123']) {
+      expect(() => parseClientIpSource(invalid)).toThrow(/Invalid CLIENT_IP_SOURCE/i);
+    }
+
+    // Valid production config with positive TRUST_PROXY
+    expect(
+      validateProductionConfig({
+        NODE_ENV: 'production',
+        CLIENT_URL: 'https://vapormic.example',
+        MONGODB_URI: 'mongodb+srv://user:pass@cluster.example/vapormic',
+        TRUST_PROXY: '1',
+        CLIENT_IP_SOURCE: 'x-real-ip'
+      }).clientIpSource
+    ).toBe('x-real-ip');
+
+    // Rejected outside production
+    expect(() =>
+      validateProductionConfig({
+        NODE_ENV: 'development',
+        CLIENT_URL: 'http://localhost:5173',
+        TRUST_PROXY: '1',
+        CLIENT_IP_SOURCE: 'x-real-ip'
+      })
+    ).toThrow(/only allowed when NODE_ENV=production/i);
+
+    // Rejected when TRUST_PROXY is disabled or zero
+    for (const badProxy of [undefined, '', 'false', '0', 0]) {
+      expect(() =>
+        validateProductionConfig({
+          NODE_ENV: 'production',
+          CLIENT_URL: 'https://vapormic.example',
+          MONGODB_URI: 'mongodb+srv://user:pass@cluster.example/vapormic',
+          TRUST_PROXY: badProxy,
+          CLIENT_IP_SOURCE: 'x-real-ip'
+        })
+      ).toThrow(/positive integer hop count/i);
+    }
+  });
+
+  it('uses validated X-Real-IP in production x-real-ip mode, ignores spoofed X-Forwarded-For, and enforces 429 per client bucket', async () => {
+    const origNodeEnv = process.env.NODE_ENV;
+    const origIpSource = process.env.CLIENT_IP_SOURCE;
+    process.env.NODE_ENV = 'production';
+    process.env.CLIENT_IP_SOURCE = 'x-real-ip';
+
+    const testApp = express();
+    testApp.set('trust proxy', 1);
+    testApp.use(
+      '/limited',
+      createRateLimiter({ windowMs: 60_000, limit: 3, register: false }),
+      (req, res) => res.json({ ok: true })
+    );
+
+    try {
+      // Three requests with DIFFERENT spoofed X-Forwarded-For values but SAME X-Real-IP share one bucket
+      const r1 = await request(testApp)
+        .get('/limited')
+        .set('X-Real-IP', '198.51.100.10')
+        .set('X-Forwarded-For', '192.0.2.10');
+      const r2 = await request(testApp)
+        .get('/limited')
+        .set('X-Real-IP', '198.51.100.10')
+        .set('X-Forwarded-For', '192.0.2.20');
+      const r3 = await request(testApp)
+        .get('/limited')
+        .set('X-Real-IP', '198.51.100.10')
+        .set('X-Forwarded-For', '192.0.2.30');
+      const r4 = await request(testApp)
+        .get('/limited')
+        .set('X-Real-IP', '198.51.100.10')
+        .set('X-Forwarded-For', '192.0.2.40');
+
+      expect(r1.status).toBe(200);
+      expect(r1.headers['ratelimit-remaining']).toBe('2');
+      expect(r2.status).toBe(200);
+      expect(r2.headers['ratelimit-remaining']).toBe('1');
+      expect(r3.status).toBe(200);
+      expect(r3.headers['ratelimit-remaining']).toBe('0');
+      expect(r4.status).toBe(429);
+
+      // Independent valid IP gets its own fresh bucket
+      const otherClient = await request(testApp)
+        .get('/limited')
+        .set('X-Real-IP', '198.51.100.20');
+      expect(otherClient.status).toBe(200);
+      expect(otherClient.headers['ratelimit-remaining']).toBe('2');
+
+      // IPv4-mapped IPv6 normalizes into the same bucket as plain IPv4
+      const mapped = await request(testApp)
+        .get('/limited')
+        .set('X-Real-IP', '::ffff:198.51.100.20');
+      expect(mapped.status).toBe(200);
+      expect(mapped.headers['ratelimit-remaining']).toBe('1');
+
+      // IPv6 addresses in the same /56 subnet share one bucket; different /56 is independent
+      const v6a = await request(testApp)
+        .get('/limited')
+        .set('X-Real-IP', '2001:db8:abcd:0001::1');
+      const v6b = await request(testApp)
+        .get('/limited')
+        .set('X-Real-IP', '2001:db8:abcd:0001::9999');
+      const v6OtherSubnet = await request(testApp)
+        .get('/limited')
+        .set('X-Real-IP', '2001:db8:abcd:0100::1');
+      expect(v6a.headers['ratelimit-remaining']).toBe('2');
+      expect(v6b.headers['ratelimit-remaining']).toBe('1');
+      expect(v6OtherSubnet.headers['ratelimit-remaining']).toBe('2');
+    } finally {
+      if (origNodeEnv === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = origNodeEnv;
+      if (origIpSource === undefined) delete process.env.CLIENT_IP_SOURCE;
+      else process.env.CLIENT_IP_SOURCE = origIpSource;
+    }
+  });
+
+  it('uses shared conservative fallback key for missing, malformed, or duplicate X-Real-IP headers and blocks X-Forwarded-For bypass', async () => {
+    const origNodeEnv = process.env.NODE_ENV;
+    const origIpSource = process.env.CLIENT_IP_SOURCE;
+    process.env.NODE_ENV = 'production';
+    process.env.CLIENT_IP_SOURCE = 'x-real-ip';
+
+    const testApp = express();
+    testApp.set('trust proxy', 1);
+    testApp.use(
+      '/limited',
+      createRateLimiter({ windowMs: 60_000, limit: 3, register: false }),
+      (req, res) => res.json({ ok: true })
+    );
+
+    const server = await new Promise((resolve) => {
+      const s = testApp.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const { port } = server.address();
+
+    const sendRaw = (headers = []) =>
+      new Promise((resolve, reject) => {
+        const req = http.request({ host: '127.0.0.1', port, path: '/limited', method: 'GET' });
+        req.on('error', reject);
+        req.on('response', (res) => {
+          res.resume();
+          res.on('end', () => resolve({ status: res.statusCode, headers: res.headers }));
+        });
+        for (const [k, v] of headers) {
+          req.appendHeader(k, v);
+        }
+        req.end();
+      });
+
+    try {
+      // Missing X-Real-IP with spoofed XFF -> fallback bucket #1
+      const missing = await sendRaw([['X-Forwarded-For', '192.0.2.1']]);
+      // Malformed comma-separated X-Real-IP with spoofed XFF -> same fallback bucket #2
+      const comma = await sendRaw([
+        ['X-Real-IP', '198.51.100.1, 198.51.100.2'],
+        ['X-Forwarded-For', '192.0.2.2']
+      ]);
+      // Duplicate identical X-Real-IP headers with spoofed XFF -> same fallback bucket #3
+      const dup = await sendRaw([
+        ['X-Real-IP', '198.51.100.55'],
+        ['X-Real-IP', '198.51.100.55'],
+        ['X-Forwarded-For', '192.0.2.3']
+      ]);
+      // Port-suffixed malformed X-Real-IP with spoofed XFF -> blocked 429 on shared fallback bucket!
+      const withPort = await sendRaw([
+        ['X-Real-IP', '198.51.100.99:8080'],
+        ['X-Forwarded-For', '192.0.2.4']
+      ]);
+
+      expect(missing.status).toBe(200);
+      expect(missing.headers['ratelimit-remaining']).toBe('2');
+      expect(comma.status).toBe(200);
+      expect(comma.headers['ratelimit-remaining']).toBe('1');
+      expect(dup.status).toBe(200);
+      expect(dup.headers['ratelimit-remaining']).toBe('0');
+      expect(withPort.status).toBe(429);
+
+      // Direct helper assertion confirms exact conservative fallback key
+      const syntheticReq = {
+        app: { get: (k) => (k === 'trust proxy' ? 1 : undefined) },
+        rawHeaders: ['X-Real-IP', 'not-an-ip', 'X-Forwarded-For', '192.0.2.99'],
+        headers: { 'x-real-ip': 'not-an-ip', 'x-forwarded-for': '192.0.2.99' },
+        ip: '192.0.2.99'
+      };
+      expect(resolveRateLimitKey(syntheticReq, 'x-real-ip')).toBe(INVALID_REAL_IP_FALLBACK_KEY);
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+      if (origNodeEnv === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = origNodeEnv;
+      if (origIpSource === undefined) delete process.env.CLIENT_IP_SOURCE;
+      else process.env.CLIENT_IP_SOURCE = origIpSource;
+    }
+  });
+
+  it('ignores X-Real-IP outside production or when CLIENT_IP_SOURCE is express (default behavior preserved)', async () => {
+    const origNodeEnv = process.env.NODE_ENV;
+    const origIpSource = process.env.CLIENT_IP_SOURCE;
+
+    try {
+      // Development mode ignores X-Real-IP even if env var is set
+      process.env.NODE_ENV = 'development';
+      process.env.CLIENT_IP_SOURCE = 'x-real-ip';
+      const devReq = {
+        app: { get: (k) => (k === 'trust proxy' ? 1 : undefined) },
+        rawHeaders: ['X-Real-IP', '198.51.100.1'],
+        headers: { 'x-real-ip': '198.51.100.1' },
+        ip: '127.0.0.1'
+      };
+      expect(resolveRateLimitKey(devReq)).toBe('127.0.0.1');
+
+      // Production with default "express" ignores X-Real-IP
+      process.env.NODE_ENV = 'production';
+      delete process.env.CLIENT_IP_SOURCE;
+      const prodDefaultReq = {
+        app: { get: (k) => (k === 'trust proxy' ? 1 : undefined) },
+        rawHeaders: ['X-Real-IP', '198.51.100.9'],
+        headers: { 'x-real-ip': '198.51.100.9' },
+        ip: '198.51.100.2'
+      };
+      expect(resolveRateLimitKey(prodDefaultReq)).toBe('198.51.100.2');
+    } finally {
+      if (origNodeEnv === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = origNodeEnv;
+      if (origIpSource === undefined) delete process.env.CLIENT_IP_SOURCE;
+      else process.env.CLIENT_IP_SOURCE = origIpSource;
+    }
   });
 });

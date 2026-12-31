@@ -78,6 +78,7 @@ Configure these in the Railway service's **Variables** tab. **Never commit real 
 | `MONGODB_URI` | Server | **Yes** | `localhost` *(dev only)* | `mongodb://` or `mongodb+srv://` (Atlas). No `localhost` fallback in production. |
 | `CLIENT_URL` | Server | **Yes** | `localhost:5173` *(dev only)* | Exact public `https://` origin (e.g., `https://your-app.example`), comma-separated if multiple. No wildcards, paths, queries, fragments, or credentials. |
 | `TRUST_PROXY` | Server | Optional | `false` | Accepts only `false` or a non-negative integer hop count. **Do not guess** — verify Railway's actual proxy hop count (Section 6). |
+| `CLIENT_IP_SOURCE` | Server | Optional | `express` | Rate-limit client IP source: `express` (default `req.ip`) or `x-real-ip` (opt-in Railway public HTTP edge mode; requires `NODE_ENV=production` and positive `TRUST_PROXY`). |
 | `UPLOADS_DIR` | Server | **Yes** *(when `REQUIRE_UPLOADS_DIR=true`)* | `server/uploads` | Exact mount path of the Railway persistent volume (e.g., set to the path shown by Railway's volume settings). |
 | `REQUIRE_UPLOADS_DIR` | Server | Recommended (`true` on Railway) | `false` | Fails startup if `UPLOADS_DIR` is unset, missing, a symlink/file, or unwritable instead of silently creating an ephemeral folder. |
 | `STORAGE_BUDGET_MB` | Server | Optional | `400` (**MiB**) | Max total audio storage budget in **MiB** (`1024 × 1024` bytes/MiB) before rejecting new uploads with `507`. |
@@ -111,6 +112,12 @@ Configure these in the Railway service's **Variables** tab. **Never commit real 
   - If `TRUST_PROXY` is too low (e.g., `false` behind a proxy), `req.secure` stays `false` and **all** public traffic (including `GET /`) returns `403`.
   - If `TRUST_PROXY` is too high, spoofed `X-Forwarded-For` / `X-Forwarded-Proto` headers can bypass per-IP rate limiting or the HTTPS guard.
   - Determine the exact proxy hop count from your live Railway deployment and verify both `GET /` (`200` over HTTPS with `Strict-Transport-Security`) and `req.ip` rate-limit behavior.
+- **Rate-limit client IP identification (`CLIENT_IP_SOURCE=x-real-ip`) **[Pending live verification]**:**
+  - In earlier live Railway testing with `TRUST_PROXY=1` and default `express` key generation, spoofed `X-Forwarded-For` values opened fresh rate-limit buckets.
+  - Opt-in `CLIENT_IP_SOURCE=x-real-ip` (requires `NODE_ENV=production` and positive `TRUST_PROXY`, e.g., `1`) reads **only** a single `net.isIP()`-validated `X-Real-IP` header normalized via `ipKeyGenerator()` (`IPv6 /56` + `::ffff:` IPv4-mapped).
+  - **Trust boundary requirement:** Relying on `X-Real-IP` depends strictly on Railway's public HTTP edge overwriting any client-supplied `X-Real-IP` header and preventing untrusted direct access to the container (keep TCP proxy disabled and avoid untrusted private-network callers).
+  - **Fallback trade-off:** Missing, duplicate, or malformed `X-Real-IP` values never fall back to `req.ip` or `X-Forwarded-For`; they share one conservative bucket (`invalid-x-real-ip`).
+  - **Do not treat this as verified until live production testing passes:** send sequential requests with different spoofed `X-Forwarded-For` values **and** a spoofed `X-Real-IP`, confirming `ratelimit-remaining` decrements on a single bucket (`59 → 58 → 57 → 56`).
 
 ---
 

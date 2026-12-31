@@ -21,6 +21,7 @@ import {
   verifyUploadsDir
 } from './services/storageService.js';
 import { getHealthReport } from './services/healthService.js';
+import { parseClientIpSource } from './middleware/rateLimit.js';
 import {
   DEFAULT_EXPIRY_BATCH_SIZE,
   DEFAULT_EXPIRY_INTERVAL_MS,
@@ -342,11 +343,25 @@ export const parseAllowedOrigins = ({
  */
 export const validateProductionConfig = (env = process.env) => {
   const trustProxy = parseTrustProxySetting(env.TRUST_PROXY);
+  const clientIpSource = parseClientIpSource(env.CLIENT_IP_SOURCE);
   const allowedOrigins = parseAllowedOrigins({
     clientUrl: env.CLIENT_URL,
     nodeEnv: env.NODE_ENV
   });
   const storageConfig = parseStorageConfig(env);
+
+  if (clientIpSource === 'x-real-ip') {
+    if (env.NODE_ENV !== 'production') {
+      throw new Error(
+        'CLIENT_IP_SOURCE=x-real-ip is only allowed when NODE_ENV=production.'
+      );
+    }
+    if (trustProxy === false || trustProxy === 0) {
+      throw new Error(
+        'CLIENT_IP_SOURCE=x-real-ip requires TRUST_PROXY to be a positive integer hop count.'
+      );
+    }
+  }
 
   if (env.NODE_ENV === 'production') {
     const uri = typeof env.MONGODB_URI === 'string' ? env.MONGODB_URI.trim() : '';
@@ -357,7 +372,7 @@ export const validateProductionConfig = (env = process.env) => {
     }
   }
 
-  return { trustProxy, allowedOrigins, storageConfig };
+  return { trustProxy, clientIpSource, allowedOrigins, storageConfig };
 };
 
 const app = express();

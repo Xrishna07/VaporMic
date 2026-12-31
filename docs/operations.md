@@ -8,6 +8,8 @@ This runbook covers day-to-day operation of VaporMic's **single-instance Railway
 
 VaporMic is intentionally designed for **1 running backend replica**:
 - **Rate limiting** (`express-rate-limit` `MemoryStore`) resets on restart and is not shared across instances.
+  - Under `CLIENT_IP_SOURCE=x-real-ip` (opt-in Railway public HTTP edge mode), all `7` limiters trust `X-Real-IP` only when validated by `net.isIP()` and present once. **Trust boundary requirement (verify live):** Railway's edge must overwrite client-supplied `X-Real-IP` and untrusted direct access must be blocked (TCP proxy disabled).
+  - **Fallback availability trade-off:** If `X-Real-IP` is missing, duplicated, or malformed in `x-real-ip` mode, requests never fall back to `req.ip` or `X-Forwarded-For`; they share one conservative fallback bucket (`invalid-x-real-ip`), failing closed against spoofing at the cost of temporarily throttling affected clients together until edge headers are fixed.
 - **Active upload tracking** (`activeUploads` in `paths.js`) is process-local.
 - **Storage reservations** (`reservedBytes` in `storageService.js`, `25 MiB` per active upload) are atomic within a single Node.js process only.
 - **Audio files** live on a single mounted persistent volume (`UPLOADS_DIR`).

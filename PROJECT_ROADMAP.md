@@ -2322,6 +2322,24 @@ the actual deployment. *(Pending live deployment.)*
     conditional seeking & Brave freeze).
   - Upload idempotency keys, real-time revocation push, and Phase `7`
     object storage / multi-instance scaling.
+- **Production rate-limit client IP fix (`CLIENT_IP_SOURCE=x-real-ip`, pending live verification):**
+  - Earlier live Railway testing (`TRUST_PROXY=1`, TCP proxy disabled)
+    showed spoofed `X-Forwarded-For` values opened separate metadata
+    rate-limit buckets (`remaining=59` on each within `19s`).
+  - Added opt-in `CLIENT_IP_SOURCE=x-real-ip` in
+    `server/src/middleware/rateLimit.js` (applied consistently to all
+    `7` limiters; default `express` preserves local dev and other
+    deployments), validated in `validateProductionConfig()` (rejected
+    outside production or when `TRUST_PROXY` is disabled/`0`).
+  - Uses `rawHeaders` single-header extraction, Node built-in
+    `net.isIP()`, and `express-rate-limit` `ipKeyGenerator()` (IPv4,
+    IPv6 `/56`, IPv4-mapped IPv6). Missing, duplicate, or malformed
+    `X-Real-IP` never falls back to `req.ip` or `X-Forwarded-For`; it
+    uses shared conservative key `invalid-x-real-ip` (documented
+    availability trade-off).
+  - **Not yet verified in live production:** Must confirm Railway's
+    public HTTP edge overwrites client-supplied `X-Real-IP` and blocks
+    untrusted direct access (TCP proxy disabled).
 - **Not yet deployed / pending live verification:** Railway free-plan
   eligibility, billing/credits terms, `500 MB` persistent volume
   availability & mount verification, Atlas connectivity, edge

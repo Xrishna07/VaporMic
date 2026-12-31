@@ -1,4 +1,115 @@
-import { rateLimit, MemoryStore } from 'express-rate-limit';
+import net from 'net';
+import { rateLimit, MemoryStore, ipKeyGenerator } from 'express-rate-limit';
+
+export const INVALID_REAL_IP_FALLBACK_KEY = 'invalid-x-real-ip';
+
+/**
+ * Parse and strictly validate CLIENT_IP_SOURCE configuration.
+ * - "express" (default): use Express req.ip (preserves local dev and existing behavior).
+ * - "x-real-ip": opt-in Railway public HTTP edge mode using validated X-Real-IP only.
+ */
+export const parseClientIpSource = (rawValue = process.env.CLIENT_IP_SOURCE) => {
+  if (rawValue === undefined || rawValue === null) {
+    return 'express';
+  }
+  const trimmed = String(rawValue).trim().toLowerCase();
+  if (trimmed === '' || trimmed === 'express') {
+    return 'express';
+  }
+  if (trimmed === 'x-real-ip') {
+    return 'x-real-ip';
+  }
+  throw new Error(
+    'Invalid CLIENT_IP_SOURCE value. Expected "express" or "x-real-ip".'
+  );
+};
+
+/**
+ * Extract a header strictly via rawHeaders so duplicate header instances
+ * (even with identical values) are detected rather than silently joined.
+ */
+const extractSingleRawHeader = (req, headerName) => {
+  const target = headerName.toLowerCase();
+  if (Array.isArray(req?.rawHeaders)) {
+    let found = null;
+    let count = 0;
+    for (let i = 0; i < req.rawHeaders.length; i += 2) {
+      const name = req.rawHeaders[i];
+      if (typeof name === 'string' && name.toLowerCase() === target) {
+        count += 1;
+        if (count > 1) {
+          return { status: 'duplicate', value: null };
+        }
+        found = req.rawHeaders[i + 1];
+      }
+    }
+    if (count === 0) {
+      return { status: 'missing', value: null };
+    }
+    return { status: 'single', value: found };
+  }
+
+  const raw = req?.headers?.[target];
+  if (raw === undefined) {
+    return { status: 'missing', value: null };
+  }
+  if (Array.isArray(raw)) {
+    return { status: 'duplicate', value: null };
+  }
+  return { status: 'single', value: raw };
+};
+
+/**
+ * Resolve the rate-limit key for an incoming request without ever logging raw IPs.
+ *
+ * In "x-real-ip" mode (strictly opt-in, production-only, positive TRUST_PROXY):
+ * - Trusts X-Real-IP ONLY when present exactly once and valid per net.isIP().
+ * - Normalizes IPv4, IPv6 (/56 subnet), and IPv4-mapped IPv6 via ipKeyGenerator().
+ * - If X-Real-IP is missing, duplicated, or malformed, does NOT fall back to req.ip
+ *   or X-Forwarded-For; instead uses the shared conservative INVALID_REAL_IP_FALLBACK_KEY.
+ *   Availability trade-off: if the edge stops sending a valid X-Real-IP, affected
+ *   requests share one bucket (failing closed against spoofing/bypass).
+ *
+ * In default "express" mode:
+ * - Preserves standard Express req.ip behavior wrapped in ipKeyGenerator().
+ */
+export const resolveRateLimitKey = (req, ipSourceOverride) => {
+  let effectiveSource = 'express';
+  if (ipSourceOverride !== undefined) {
+    effectiveSource = ipSourceOverride;
+  } else {
+    try {
+      effectiveSource = parseClientIpSource(process.env.CLIENT_IP_SOURCE);
+    } catch {
+      effectiveSource = 'express';
+    }
+  }
+
+  const trustProxy = req?.app?.get?.('trust proxy');
+  const hasPositiveTrustProxy = Number.isInteger(trustProxy) && trustProxy > 0;
+
+  if (
+    effectiveSource === 'x-real-ip' &&
+    process.env.NODE_ENV === 'production' &&
+    hasPositiveTrustProxy
+  ) {
+    const header = extractSingleRawHeader(req, 'x-real-ip');
+    if (header.status !== 'single' || typeof header.value !== 'string') {
+      return INVALID_REAL_IP_FALLBACK_KEY;
+    }
+    const candidate = header.value.trim();
+    if (candidate.length === 0 || net.isIP(candidate) === 0) {
+      return INVALID_REAL_IP_FALLBACK_KEY;
+    }
+    return ipKeyGenerator(candidate);
+  }
+
+  const fallbackIp = req?.ip || req?.socket?.remoteAddress || '';
+  if (typeof fallbackIp === 'string' && net.isIP(fallbackIp) !== 0) {
+    return ipKeyGenerator(fallbackIp);
+  }
+  return 'unknown';
+};
 
 /**
  * Centralized per-IP rate-limit policy constants (single-instance in-memory store).
@@ -72,6 +183,7 @@ export const createRateLimiter = ({
   limit,
   message = 'Too many requests. Please try again shortly.',
   register = true,
+  ipSource,
   ...options
 }) => {
   const store = options.store || new MemoryStore();
@@ -85,6 +197,7 @@ export const createRateLimiter = ({
     store,
     standardHeaders: true,
     legacyHeaders: false,
+    keyGenerator: (req) => resolveRateLimitKey(req, ipSource),
     handler: (req, res, next, limiterOptions) => {
       res.status(limiterOptions.statusCode).json({
         error: message

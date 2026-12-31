@@ -37,6 +37,8 @@ import {
   completePlaybackNote,
   destroyNoteById
 } from '../services/noteLifecycleService.js';
+import { isCapacityError } from '../services/storageService.js';
+import { sanitizeErrorMeta } from '../middleware/requestLogger.js';
 
 const safeCleanupUploadedFile = (filePath) => {
   if (!filePath) return;
@@ -44,9 +46,14 @@ const safeCleanupUploadedFile = (filePath) => {
     fs.unlinkSync(filePath);
   } catch (unlinkError) {
     if (unlinkError.code !== 'ENOENT') {
+      const meta = sanitizeErrorMeta(unlinkError);
       console.error(
-        '[Upload Cleanup] Failed to remove uploaded file:',
-        unlinkError.code || unlinkError.message
+        JSON.stringify({
+          level: 'error',
+          event: 'upload_cleanup_error',
+          errorName: meta.name,
+          errorCode: meta.code
+        })
       );
     }
   }
@@ -135,7 +142,15 @@ const pipeAudioStream = ({ absolutePath, rangeOptions, statusCode, headers, res 
     if (errorHandled) return;
     errorHandled = true;
 
-    console.error('[Stream] Audio file stream error:', error.code || error.message);
+    const meta = sanitizeErrorMeta(error);
+    console.error(
+      JSON.stringify({
+        level: 'error',
+        event: 'audio_stream_error',
+        errorName: meta.name,
+        errorCode: meta.code
+      })
+    );
 
     if (!res.headersSent) {
       if (error.code === 'ENOENT') {
@@ -171,7 +186,25 @@ const pipeAudioStream = ({ absolutePath, rangeOptions, statusCode, headers, res 
  * @route   POST /api/notes
  * @desc    Upload an ephemeral audio note
  */
+const AMBIGUOUS_SAVE_ERROR_NAMES = new Set([
+  'MongoNetworkError',
+  'MongoNetworkTimeoutError',
+  'MongoWriteConcernError'
+]);
+
+const isAmbiguousSaveError = (error) => {
+  if (!error) return false;
+  if (typeof error.name === 'string' && AMBIGUOUS_SAVE_ERROR_NAMES.has(error.name)) {
+    return true;
+  }
+  return false;
+};
+
 export const createNote = async (req, res) => {
+  let saveAttempted = false;
+  let noteSaved = false;
+  let preserveUploadedFile = false;
+  let retainedBytes = null;
   try {
     if (!req.file) {
       return res.status(400).json({ error: 'Audio file is required' });
@@ -232,7 +265,11 @@ export const createNote = async (req, res) => {
       expiresAt
     });
 
+    saveAttempted = true;
     await newNote.save();
+    noteSaved = true;
+    preserveUploadedFile = true;
+    retainedBytes = req.file.size;
 
     // Deliver the raw sender capability exclusively via an HttpOnly note-scoped cookie
     res.setHeader('Cache-Control', 'no-store');
@@ -252,15 +289,46 @@ export const createNote = async (req, res) => {
       url: `/listen/${customId}`
     });
   } catch (error) {
-    console.error('Error creating note:', error);
-    // Clean up uploaded file if DB save fails
-    if (req.file) {
+    const meta = sanitizeErrorMeta(error);
+    console.error(
+      JSON.stringify({
+        level: 'error',
+        event: 'note_create_error',
+        requestId: res.locals.requestId,
+        errorName: meta.name,
+        errorCode: meta.code
+      })
+    );
+    // Preserve audio when the note is already committed OR when a MongoDB save
+    // outcome is ambiguous (network/write-concern error where commit may have succeeded).
+    // Clean up only when note creation is confirmed not to have committed.
+    const ambiguousSave = saveAttempted && !noteSaved && isAmbiguousSaveError(error);
+    if (noteSaved || ambiguousSave) {
+      preserveUploadedFile = true;
+      retainedBytes = req.file ? req.file.size : null;
+    } else if (req.file) {
       safeCleanupUploadedFile(req.file.path);
+    }
+
+    // Return 507 ONLY when note creation is guaranteed not to have occurred.
+    // Once save() has been attempted, return 500 so the frontend keeps its
+    // uncertain-outcome / duplicate-creation warning.
+    if (!saveAttempted && isCapacityError(error)) {
+      res.setHeader('Cache-Control', 'no-store');
+      return res.status(507).json({
+        error: 'Storage is temporarily full. Please try again later.'
+      });
     }
     return res.status(500).json({ error: 'Server error while creating voice note' });
   } finally {
     if (req.file && typeof req.file.releaseUploadTracking === 'function') {
       req.file.releaseUploadTracking();
+    }
+    if (req.uploadReservation) {
+      req.uploadReservation.finishWrite({
+        retainedBytes: preserveUploadedFile ? retainedBytes : null,
+        invalidate: !preserveUploadedFile
+      });
     }
   }
 };
@@ -320,7 +388,16 @@ export const claimNote = async (req, res) => {
       }
     });
   } catch (error) {
-    console.error('[Claim] Error claiming note:', error);
+    const meta = sanitizeErrorMeta(error);
+    console.error(
+      JSON.stringify({
+        level: 'error',
+        event: 'note_claim_error',
+        requestId: res.locals.requestId,
+        errorName: meta.name,
+        errorCode: meta.code
+      })
+    );
     return res.status(500).json({ error: 'Server error while claiming note' });
   }
 };
@@ -359,7 +436,16 @@ export const getNote = async (req, res) => {
       }
     });
   } catch (error) {
-    console.error('Error fetching note:', error);
+    const meta = sanitizeErrorMeta(error);
+    console.error(
+      JSON.stringify({
+        level: 'error',
+        event: 'note_fetch_error',
+        requestId: res.locals.requestId,
+        errorName: meta.name,
+        errorCode: meta.code
+      })
+    );
     return res.status(500).json({ error: 'Server error while checking note' });
   }
 };
@@ -463,7 +549,16 @@ export const streamNote = async (req, res) => {
       });
     }
   } catch (error) {
-    console.error('Error streaming audio:', error);
+    const meta = sanitizeErrorMeta(error);
+    console.error(
+      JSON.stringify({
+        level: 'error',
+        event: 'note_stream_error',
+        requestId: res.locals.requestId,
+        errorName: meta.name,
+        errorCode: meta.code
+      })
+    );
     if (!res.headersSent) {
       return res.status(500).json({ error: 'Failed to stream audio' });
     }
@@ -520,7 +615,16 @@ export const heartbeatNote = async (req, res) => {
       playbackLeaseExpiresAt: renewedNote.playbackLeaseExpiresAt
     });
   } catch (error) {
-    console.error('[Heartbeat] Error renewing playback lease:', error);
+    const meta = sanitizeErrorMeta(error);
+    console.error(
+      JSON.stringify({
+        level: 'error',
+        event: 'note_heartbeat_error',
+        requestId: res.locals.requestId,
+        errorName: meta.name,
+        errorCode: meta.code
+      })
+    );
     return res.status(500).json({ error: 'Server error while renewing playback lease' });
   }
 };
@@ -552,7 +656,16 @@ export const completeNote = async (req, res) => {
       .status(result.statusCode)
       .json(result.ok ? result.body : { error: result.error });
   } catch (error) {
-    console.error('[Complete] Error completing note:', error);
+    const meta = sanitizeErrorMeta(error);
+    console.error(
+      JSON.stringify({
+        level: 'error',
+        event: 'note_complete_error',
+        requestId: res.locals.requestId,
+        errorName: meta.name,
+        errorCode: meta.code
+      })
+    );
     return res.status(500).json({ error: 'Server error while completing note' });
   }
 };
@@ -584,7 +697,16 @@ export const destroyNote = async (req, res) => {
       .status(result.statusCode)
       .json(result.ok ? result.body : { error: result.error });
   } catch (error) {
-    console.error('[Destroy] Error destroying note:', error);
+    const meta = sanitizeErrorMeta(error);
+    console.error(
+      JSON.stringify({
+        level: 'error',
+        event: 'note_destroy_error',
+        requestId: res.locals.requestId,
+        errorName: meta.name,
+        errorCode: meta.code
+      })
+    );
     return res.status(500).json({ error: 'Server error while destroying note' });
   }
 };

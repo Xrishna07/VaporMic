@@ -1,5 +1,6 @@
 import express from 'express';
 import { upload } from '../middleware/upload.js';
+import { reserveUploadSpace } from '../services/storageService.js';
 import {
   uploadLimiter,
   metadataLimiter,
@@ -21,8 +22,24 @@ import {
 
 const router = express.Router();
 
-// Upload audio note (rate limit strictly BEFORE Multer so blocked requests never write files)
-router.post('/notes', uploadLimiter, upload.single('audio'), createNote);
+// Wrap Multer so the storage reservation stays active until Multer finishes writing
+// and is released exactly once on Multer errors or missing-file requests.
+const handleAudioUpload = (req, res, next) => {
+  req.uploadReservation?.beginWrite();
+  upload.single('audio')(req, res, (err) => {
+    if (err) {
+      req.uploadReservation?.finishWrite({ invalidate: true });
+      return next(err);
+    }
+    if (!req.file) {
+      req.uploadReservation?.finishWrite({ retainedBytes: 0 });
+    }
+    return next();
+  });
+};
+
+// Upload audio note (rate limit -> storage capacity reservation -> Multer -> controller)
+router.post('/notes', uploadLimiter, reserveUploadSpace, handleAudioUpload, createNote);
 
 // Get note metadata / status (read-only; never claims playback)
 router.get('/notes/:id', metadataLimiter, getNote);

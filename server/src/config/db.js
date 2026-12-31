@@ -1,4 +1,5 @@
 import mongoose from 'mongoose';
+import { sanitizeErrorMeta } from '../middleware/requestLogger.js';
 
 const READY_STATE_LABELS = Object.freeze({
   0: 'disconnected',
@@ -22,10 +23,24 @@ export const connectDB = async (
       autoIndex: false,
       ...options
     });
-    console.log(`[MongoDB] Connected successfully: ${conn.connection.host}`);
+    console.log(
+      JSON.stringify({
+        level: 'info',
+        event: 'db_connected',
+        status: 'connected'
+      })
+    );
     return conn;
   } catch (error) {
-    console.error(`[MongoDB] Connection error: ${error.message}`);
+    const meta = sanitizeErrorMeta(error);
+    console.error(
+      JSON.stringify({
+        level: 'error',
+        event: 'db_connect_error',
+        errorName: meta.name,
+        errorCode: meta.code
+      })
+    );
     throw error;
   }
 };

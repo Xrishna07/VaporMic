@@ -93,6 +93,18 @@ test.describe('Mocked UI error states, guards, storage & route races (UI-only)',
         match: /currently unavailable/i
       },
       {
+        label: '507',
+        respond: (route) =>
+          route.fulfill({
+            status: 507,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              error: 'Storage is temporarily full. Please try again later.'
+            })
+          }),
+        match: /storage is temporarily full/i
+      },
+      {
         label: '504',
         respond: (route) =>
           route.fulfill({ status: 504, contentType: 'text/html', body: '<h1>Gateway Timeout</h1>' }),
@@ -134,6 +146,52 @@ test.describe('Mocked UI error states, guards, storage & route races (UI-only)',
       await expect(page.getByRole('heading', { name: /review your voice note/i })).toBeVisible();
       await expect(page.getByRole('button', { name: /create secret link/i })).toBeVisible();
     }
+  });
+
+  test('confirmed pre-upload 507 preserves preview, shows no duplicate-creation warning, and succeeds on manual retry', async ({
+    page
+  }) => {
+    let attempt = 0;
+    await page.route('**/api/notes', async (route) => {
+      if (route.request().method() !== 'POST') {
+        await route.continue();
+        return;
+      }
+      attempt += 1;
+      if (attempt === 1) {
+        await route.fulfill({
+          status: 507,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            error: 'Storage is temporarily full. Please try again later.'
+          })
+        });
+        return;
+      }
+      await route.fulfill({
+        status: 201,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          success: true,
+          id: 'retry507ok01',
+          url: '/listen/retry507ok01'
+        })
+      });
+    });
+
+    await recordToPreview(page, 1200);
+
+    // First attempt returns 507 (no automatic retry, no duplicate-creation warning)
+    await page.getByRole('button', { name: /create secret link/i }).click();
+    await expect(page.getByText(/storage is temporarily full/i)).toBeVisible();
+    await expect(page.getByText(/second link/i)).toHaveCount(0);
+    await expect(page.getByRole('heading', { name: /review your voice note/i })).toBeVisible();
+    expect(attempt).toBe(1);
+
+    // Manual retry succeeds cleanly
+    await page.getByRole('button', { name: /create secret link/i }).click();
+    await expect(page.getByRole('heading', { name: /voice note link ready/i })).toBeVisible();
+    expect(attempt).toBe(2);
   });
 
   test('recipient metadata load errors (500, 503, 429, 404) and Try Again recovery', async ({

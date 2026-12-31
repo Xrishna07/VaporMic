@@ -14,6 +14,8 @@ import {
   hashPlaybackToken,
   verifySessionHash
 } from './playbackService.js';
+import { invalidateStorageUsageCache } from './storageService.js';
+import { sanitizeErrorMeta } from '../middleware/requestLogger.js';
 
 const buildUnexpiredFilter = (now) => {
   const legacyExpiryCutoff = new Date(now.getTime() - NOTE_TTL_MS);
@@ -38,13 +40,22 @@ export const deleteNoteFileSafely = async (storedFilePath) => {
 
   try {
     await fs.promises.unlink(absolutePath);
+    invalidateStorageUsageCache();
     return { deleted: true, alreadyMissing: false };
   } catch (err) {
     if (err.code === 'ENOENT') {
       return { deleted: true, alreadyMissing: true };
     }
-    console.error('[Cleanup] Failed to delete audio file:', err.code || err.message);
-    return { deleted: false, errorCode: err.code || 'UNLINK_FAILED' };
+    const meta = sanitizeErrorMeta(err);
+    console.error(
+      JSON.stringify({
+        level: 'error',
+        event: 'cleanup_unlink_error',
+        errorName: meta.name,
+        errorCode: meta.code
+      })
+    );
+    return { deleted: false, errorCode: meta.code };
   }
 };
 

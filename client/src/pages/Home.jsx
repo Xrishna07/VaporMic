@@ -98,6 +98,12 @@ const getUploadErrorMessage = (statusCode, data, retryAfterHeader) => {
       'Service is temporarily unavailable. Your recording is still saved locally — please retry shortly.'
     );
   }
+  if (statusCode === 507) {
+    return (
+      serverError ||
+      'Storage is temporarily full. Keep this tab open and try uploading again later.'
+    );
+  }
   if (statusCode === 502 || statusCode === 504) {
     return `Gateway error (${statusCode}) while uploading your note.${DUPLICATE_RISK_WARNING}`;
   }

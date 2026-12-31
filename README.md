@@ -85,8 +85,8 @@ VaporMic/
 ## Getting Started
 
 ### Prerequisites
-- Node.js `>=20.19.0` (required by Mongoose 9; verified locally on `v22.23.2`)
-- MongoDB running locally on `127.0.0.1:27017` (or set `MONGODB_URI`; verified locally on `8.2.3`)
+- Node.js `^22.12.0` (enforced via `engines` in root, `server`, and `client` `package.json`; verified locally on `v22.23.2`)
+- MongoDB running locally on `127.0.0.1:27017` (or MongoDB Atlas via `MONGODB_URI`; verified locally on `8.2.3`)
 
 ### Install Dependencies
 ```bash
@@ -94,14 +94,21 @@ npm run install:all
 ```
 
 ### Environment Configuration
-Copy `server/.env.example` to `server/.env`:
-```env
-NODE_ENV=development
-PORT=5000
-MONGODB_URI=mongodb://localhost:27017/vapormic
-CLIENT_URL=http://localhost:5173
-TRUST_PROXY=false
-```
+Copy `server/.env.example` to `server/.env` (development only — never commit real `.env` files):
+
+| Variable | Side | Required in Prod? | Purpose |
+|---|---|---|---|
+| `NODE_ENV` | Server | **Yes** (`production`) | Enables strict prod config validation, HTTPS guard, `Secure` cookies, and HSTS. |
+| `PORT` | Server | Optional (`5000`) | HTTP listen port (hosting providers typically inject `PORT`). |
+| `MONGODB_URI` | Server | **Yes** | MongoDB URI (`mongodb://` or `mongodb+srv://` for Atlas). No `localhost` fallback in prod. |
+| `CLIENT_URL` | Server | **Yes** | Exact HTTPS origin(s), comma-separated; no wildcards, paths, queries, fragments, or credentials. |
+| `TRUST_PROXY` | Server | Optional (`false`) | `false` or non-negative integer hop count. Verify against your hosting provider before enabling. |
+| `UPLOADS_DIR` | Server | Optional (`server/uploads`) | Canonical audio storage directory; point to a writable persistent disk mounted before Node starts. |
+| `REQUIRE_UPLOADS_DIR` | Server | Optional (`false`) | Set to `true` on Railway so startup fails fast if `UPLOADS_DIR` is unset/missing instead of recreating an ephemeral folder. |
+| `STORAGE_BUDGET_MB` | Server | Optional (`400` MiB) | Max audio storage budget in **MiB** (`1024 × 1024` bytes) before rejecting new uploads with `507`. |
+| `MIN_FREE_DISK_MB` | Server | Optional (`50` MiB) | Minimum OS free space (via `fs.promises.statfs`) in **MiB** required after reserving a `25 MiB` upload slot. |
+| `HEALTH_CACHE_TTL_MS` | Server | Optional (`30000` ms) | Cache TTL for storage usage and write-probe snapshots used by `GET /api/health` and upload checks. |
+| `VITE_API_BASE_URL` | Client (build-time) | Optional (`""`) | Dev-only API origin in `client/.env`. Production builds (`vite build`) force `""` for same-origin `/api` calls. |
 
 ### Run Development Servers & Tests
 ```bash
@@ -125,14 +132,39 @@ npm run client:build
 
 ---
 
-## Production Configuration & Deployment Requirements
+## Documentation & Deployment Guides
+
+- **[Deployment Guide (`docs/deployment.md`)](docs/deployment.md)** — Node.js `^22.12.0`, MongoDB Atlas setup, Railway single-service deployment (`npm run build:prod` / `npm run server:start`), environment variables, persistent volume mount verification, HTTPS / `TRUST_PROXY`, healthchecks, and live verification checklist.
+- **[Operations Runbook (`docs/operations.md`)](docs/operations.md)** — Single-instance constraints, storage capacity (`507` / `200 degraded`), cleanup workers, structured secret-safe logging, `₹0` monthly budget safeguards, rollback, and troubleshooting.
+
+## Production Configuration & Build Commands
+
+VaporMic targets **Option A**: a single-service, same-origin Node.js deployment where Express serves the built React app (`client/dist`) and `/api` from the same origin, backed by MongoDB Atlas and a persistent volume. *(Planned target under a strict `₹0` monthly budget: Railway free plan with a `500 MB` target persistent volume; hosting setup, eligibility, proxy topology, and live verification remain pending.)*
+
+### Reproducible Production Commands (Windows & Linux)
+```bash
+# Install production-only backend dependencies from server/package-lock.json
+npm run install:server:prod
+
+# Install client dependencies (uses --include=dev so Vite/Tailwind build even if NODE_ENV=production)
+npm run install:client:ci
+
+# Run both clean installs above and build client/dist (forces same-origin VITE_API_BASE_URL="")
+npm run build:prod
+
+# Start backend API + production frontend serving (requires NODE_ENV=production and env vars below)
+npm run server:start
+```
 
 When `NODE_ENV=production`:
-- **`MONGODB_URI`** is required (no `localhost` fallback).
+- **`MONGODB_URI`** is required (no `localhost` fallback; supports `mongodb+srv://` for Atlas).
 - **`CLIENT_URL`** is required and must contain exact `https://` origin(s) (single origin or comma-separated list; no wildcards, paths, queries, fragments, embedded credentials, or `localhost` fallbacks).
-- **HTTPS** is required on all API routes except `GET /api/health` (insecure requests return `403`). HTTPS must **also** be enforced at the hosting/reverse-proxy layer — app-level rejection cannot undo plaintext transmission that already happened.
-- **`TRUST_PROXY`** defaults to `false` and accepts only `false` or a non-negative integer hop count. Verify the exact hop count against your deployment provider and network topology before enabling (do not assume `TRUST_PROXY=1` is universally safe).
-- **Same-origin deployment** (serving frontend and proxying `/api` from the same origin) is strongly recommended so `HttpOnly`, `SameSite=Lax` cookies work reliably without cross-site cookie issues.
+- **`UPLOADS_DIR` & storage protection:** Point `UPLOADS_DIR` to a **persistent disk** mounted and writable before Node starts, and set `REQUIRE_UPLOADS_DIR=true` on Railway so startup fails fast if the mount is missing (note: directory existence/writability alone cannot prove a persistent volume is mounted — verify manually after deploy). New uploads reserve `25 MiB` atomically against `STORAGE_BUDGET_MB` (default `400 MiB`) and `MIN_FREE_DISK_MB` (default `50 MiB` via `fs.promises.statfs`), returning `507` when full without blocking existing playback, completion, revocation, or cleanup. `GET /api/health` returns `200 ok`, `200 degraded` (capacity full, existing ops healthy), or `503 unavailable` (DB or storage unavailable) with no paths, byte counts, or note IDs.
+- **Structured, secret-safe logging:** Request logs emit server-generated request IDs, redacted route templates (`/api/notes/[redacted]`, `/listen/[redacted]`), status, and duration — skipping routine healthy `/api/health` and `/assets/*` hits, and never logging cookies, tokens, query strings, credentials, raw error messages, or filesystem paths.
+- **`TRUST_PROXY`** defaults to `false` and accepts only `false` or a non-negative integer hop count. Verify the exact hop count against your deployment provider and network topology before enabling (do not guess `TRUST_PROXY=1`).
+- **`VITE_API_BASE_URL`** is forced to `""` during `vite build` (`mode === 'production'`) so a local `client/.env` URL cannot accidentally leak into `client/dist/`.
+- **HTTPS** is required on all API routes except `GET /api/health` (insecure requests return `403`). HTTPS must **also** be enforced with HTTP→HTTPS redirection at the hosting/reverse-proxy layer — app-level rejection cannot undo plaintext transmission that already happened.
+- **Same-origin deployment & frontend caching:** When `NODE_ENV=production`, Express validates that `client/dist/index.html` is a readable regular file before listening, serves static files strictly from `client/dist/` (blocking `/api`, `/uploads`, dotfiles, and traversal), serves `GET`/`HEAD` SPA fallback for `/listen/:id`, sets `Cache-Control: no-cache` on `index.html`, and sets `public, max-age=31536000, immutable` only on fingerprinted `/assets/*` bundles. Missing assets and non-`GET`/`HEAD` requests never receive SPA HTML. This keeps `HttpOnly`, `SameSite=Lax` cookies working reliably without cross-site cookie or `Retry-After` CORS issues.
 - **Security headers:** The API disables `X-Powered-By` and sets `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Permissions-Policy: microphone=(self), camera=(), geolocation=()`, `Cache-Control: no-store` on `/api/notes` responses (and `private, no-store` on streams), and `Strict-Transport-Security: max-age=31536000` on secure production responses (no `includeSubDomains` until verified for the deployment domain). Equivalent headers for the frontend HTML document must be configured and verified at the hosting layer.
 
 ---

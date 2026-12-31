@@ -628,6 +628,7 @@ test.describe('Audio seeking compatibility regression tests (simulated media —
 
     await page.goto(`/listen/${noteId}`);
     await page.getByTitle('Play Note').click();
+    await expect(page.getByTitle('Pause Note')).toBeVisible();
     await page.evaluate(() => window.__triggerStalledSeek());
 
     const restartBtn = page.getByRole('button', { name: /restart from beginning/i });
@@ -692,6 +693,7 @@ test.describe('Audio seeking compatibility regression tests (simulated media —
 
     await page.goto(`/listen/${noteId}`);
     await page.getByTitle('Play Note').click();
+    await expect(page.getByTitle('Pause Note')).toBeVisible();
     await page.evaluate(() => window.__triggerStalledSeek());
 
     const restartBtn = page.getByRole('button', { name: /restart from beginning/i });

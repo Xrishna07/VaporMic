@@ -2,12 +2,18 @@
   "name": "vapormic",
   "version": "1.0.0",
   "description": "VaporMic - Production-ready ephemeral voice note web application",
+  "engines": {
+    "node": "^22.12.0"
+  },
   "scripts": {
     "dev": "concurrently -n \"server,client\" -c \"cyan,magenta\" \"npm run server\" \"npm run client\"",
     "server": "npm run dev --prefix server",
     "server:start": "npm start --prefix server",
     "client": "npm run dev --prefix client",
     "client:build": "npm run build --prefix client",
+    "install:server:prod": "npm ci --omit=dev --prefix server",
+    "install:client:ci": "npm ci --include=dev --prefix client",
+    "build:prod": "npm run install:server:prod && npm run install:client:ci && npm run client:build",
     "test": "npm test --prefix server",
     "test:e2e": "npm run test:e2e --prefix client",
     "install:all": "npm install && npm install --prefix server && npm install --prefix client"

@@ -18,6 +18,8 @@ import {
   deleteNoteFileSafely,
   deleteTerminalNoteRecord
 } from './noteLifecycleService.js';
+import { invalidateStorageUsageCache } from './storageService.js';
+import { sanitizeErrorMeta } from '../middleware/requestLogger.js';
 
 export const DEFAULT_EXPIRY_INTERVAL_MS = 60 * 1000; // 60 seconds
 export const DEFAULT_EXPIRY_BATCH_SIZE = 50;
@@ -28,6 +30,13 @@ let activeSweepPromise = null;
 let activeExpiryTimer = null;
 let activeOrphanPromise = null;
 let activeOrphanTimer = null;
+let lastExpiryWorkerStatus = null;
+let lastOrphanWorkerStatus = null;
+
+export const getCleanupWorkerStatus = () => ({
+  expiry: lastExpiryWorkerStatus,
+  orphanRecovery: lastOrphanWorkerStatus
+});
 
 /**
  * Check if a MongoDB index is a single-field TTL index on `createdAt`.
@@ -126,9 +135,14 @@ const recordCleanupAttemptFailure = async (noteId, attemptTime) => {
       }
     );
   } catch (error) {
+    const meta = sanitizeErrorMeta(error);
     console.error(
-      '[Expiry] Failed to update cleanup attempt metadata:',
-      error.message
+      JSON.stringify({
+        level: 'error',
+        event: 'expiry_attempt_update_error',
+        errorName: meta.name,
+        errorCode: meta.code
+      })
     );
   }
 };
@@ -332,15 +346,35 @@ export const runExpirySweep = async ({
         await deleteTerminalNoteRecord(targetNote, TERMINAL_STATUSES);
         summary.deleted += 1;
       } catch (error) {
+        const meta = sanitizeErrorMeta(error);
         console.error(
-          `[Expiry] Error cleaning up note ${candidate.customId}:`,
-          error.message
+          JSON.stringify({
+            level: 'error',
+            event: 'expiry_note_cleanup_error',
+            errorName: meta.name,
+            errorCode: meta.code
+          })
         );
         if (targetNote?._id) {
           await recordCleanupAttemptFailure(targetNote._id, now);
         }
         summary.failed += 1;
       }
+    }
+
+    lastExpiryWorkerStatus = {
+      lastRunAt: new Date().toISOString(),
+      status: summary.failed > 0 ? 'partial_failure' : 'ok',
+      summary: { ...summary }
+    };
+    if (summary.deleted > 0 || summary.failed > 0 || summary.expired > 0) {
+      console.log(
+        JSON.stringify({
+          level: summary.failed > 0 ? 'warn' : 'info',
+          event: 'expiry_sweep',
+          ...summary
+        })
+      );
     }
 
     return summary;
@@ -370,7 +404,20 @@ export const startExpiryWorker = ({
 
   const triggerSweep = () => {
     runExpirySweep({ batchSize }).catch((error) => {
-      console.error('[Expiry] Sweep error:', error.message);
+      const meta = sanitizeErrorMeta(error);
+      lastExpiryWorkerStatus = {
+        lastRunAt: new Date().toISOString(),
+        status: 'error',
+        errorCode: meta.code
+      };
+      console.error(
+        JSON.stringify({
+          level: 'error',
+          event: 'expiry_sweep_error',
+          errorName: meta.name,
+          errorCode: meta.code
+        })
+      );
     });
   };
 
@@ -670,19 +717,39 @@ export const runOrphanRecovery = async ({
 
         try {
           await fs.unlink(filePath);
-          console.log(`[Orphan Recovery] Deleted orphan audio: ${entry.name}`);
+          invalidateStorageUsageCache();
           summary.deleted += 1;
         } catch (unlinkError) {
           if (unlinkError.code === 'ENOENT') continue;
           throw unlinkError;
         }
       } catch (fileError) {
+        const meta = sanitizeErrorMeta(fileError);
         console.error(
-          `[Orphan Recovery] Error processing ${entry.name}:`,
-          fileError.code || fileError.message
+          JSON.stringify({
+            level: 'error',
+            event: 'orphan_file_error',
+            errorName: meta.name,
+            errorCode: meta.code
+          })
         );
         summary.failed += 1;
       }
+    }
+
+    lastOrphanWorkerStatus = {
+      lastRunAt: new Date().toISOString(),
+      status: summary.failed > 0 ? 'partial_failure' : 'ok',
+      summary: { ...summary }
+    };
+    if (summary.deleted > 0 || summary.failed > 0) {
+      console.log(
+        JSON.stringify({
+          level: summary.failed > 0 ? 'warn' : 'info',
+          event: 'orphan_recovery',
+          ...summary
+        })
+      );
     }
 
     return summary;
@@ -712,7 +779,20 @@ export const startOrphanRecoveryWorker = ({
 
   const triggerRecovery = () => {
     runOrphanRecovery({ gracePeriodMs }).catch((error) => {
-      console.error('[Orphan Recovery] Sweep error:', error.message);
+      const meta = sanitizeErrorMeta(error);
+      lastOrphanWorkerStatus = {
+        lastRunAt: new Date().toISOString(),
+        status: 'error',
+        errorCode: meta.code
+      };
+      console.error(
+        JSON.stringify({
+          level: 'error',
+          event: 'orphan_sweep_error',
+          errorName: meta.name,
+          errorCode: meta.code
+        })
+      );
     });
   };
 

@@ -1952,53 +1952,297 @@ explicitly retained above.)*
 
 #### Task 6.1 --- Validate production configuration
 
-**Files to modify:** - `server/.env.example` - `README.md` -
-Provider-specific deployment configuration, if present.
+**Files to modify:** - `package.json` - `package-lock.json` -
+`server/package.json` - `server/package-lock.json` -
+`client/package.json` - `client/package-lock.json` -
+`client/vite.config.js` - `server/src/server.js` -
+`server/.env.example` - `README.md`
 
-**Work:** - \[ \] Document required environment variables. - \[ \]
+**Work:** - \[x\] Document required environment variables. - \[x\]
 Validate required configuration at startup. - \[ \] Configure production
-origins, database, and storage paths. - \[ \] Separate development and
-production settings.
+origins, database, and storage paths. *(Code/validation ready; actual
+Atlas URI, public HTTPS origin, `TRUST_PROXY`, and persistent volume
+mount path pending hosting provider selection & deployment.)* - \[x\]
+Separate development and production settings.
 
-**Testing/verification:** - \[ \] Verify startup with a clean
-production-like environment. - \[ \] Verify missing/invalid required
-configuration fails clearly. - \[ \] Verify no secrets are committed to
+**Testing/verification:** - \[x\] Verify startup with a clean
+production-like environment. *(Verified locally against isolated
+`vapormic_test` + OS temp `UPLOADS_DIR`, `CLIENT_URL=https://vapormic.example`,
+`NODE_ENV=production`.)* - \[x\] Verify missing/invalid required
+configuration fails clearly. - \[x\] Verify no secrets are committed to
 the repository.
+
+**Task 6.1 notes:**
+- **Approved architecture:** Option A (single-service, same-origin Node
+  deployment with Express serving `client/dist`, MongoDB Atlas, and a
+  mounted persistent disk). Hosting provider selection remains pending;
+  Express static serving & SPA fallback belong to **Task 6.2**.
+- **Node.js standardization (`^22.12.0`):** Added `"engines": { "node":
+  "^22.12.0" }` across root, `server`, and `client` `package.json` and
+  synchronized all three lockfiles (zero unrelated version bumps).
+- **Removed accidental self-reference:** Removed `"vapormic":
+  "file:.."` from `client/package.json` and `client/package-lock.json`
+  (confirmed zero imports/references in `client/`). Also avoided an
+  `npm 10` `--prefix` quirk where `npm install --package-lock-only
+  --prefix` from the parent directory injects `"vapormic": "file:.."`
+  into sub-package `package.json`/lockfiles; kept lockfiles surgical and
+  clean.
+- **Reproducible production scripts (Windows & Linux portable):**
+  - `npm run install:server:prod` → `npm ci --omit=dev --prefix server`
+  - `npm run install:client:ci` → `npm ci --prefix client`
+  - `npm run build:prod` → runs both clean installs and `npm run
+    client:build` (includes Vite/Tailwind build deps for client while
+    keeping server deps production-only).
+  - Updated `client/vite.config.js` so `mode === 'production'` forces
+    `'import.meta.env.VITE_API_BASE_URL': JSON.stringify('')` —
+    preventing any local `client/.env` URL from leaking into
+    `client/dist/` (verified `0` localhost hits in built JS).
+- **Startup log & docs:** Fixed misleading production startup log in
+  `server/src/server.js` (`Listening on port <port> (production)` +
+  validated HTTPS origins count/list). Updated `server/.env.example` and
+  `README.md` with all `7` variables (`NODE_ENV`, `PORT`, `MONGODB_URI`,
+  `CLIENT_URL`, `TRUST_PROXY`, `UPLOADS_DIR`, `VITE_API_BASE_URL`).
+- **Verification results:**
+  - `npm run build:prod` passed (`0` prod vulnerabilities on both
+    `server` and `client`; `vitest` confirmed absent during prod-only
+    install; `client/node_modules/vapormic` junction removed;
+    `client/dist/assets/index-BsrmNs2y.js` `328.10 kB`, `0` localhost
+    URLs).
+  - Isolated production-like startup passed (`/api/health` `200`, plain
+    HTTP `/api/notes/:id` `403`, clean shutdown); invalid configs
+    (`missing_uri`, `http_origin`, `bad_trust_proxy`) rejected cleanly.
+  - `npm run lint --prefix client`: `0` errors, `1` pre-existing
+    warning (`src/App.jsx:22`).
+  - `npm audit --omit=dev` (`server` & `client`): `0` vulnerabilities.
+    *(Note: npm printed a deprecation notice for `multer@1.4.5-lts.2` —
+    not upgraded in Task `6.1`.)*
+  - `npm test`: **`16/16` files, `182/182` tests passed** (`33.45s`).
+  - `npm run test:e2e`: Initial run passed `38/39` (`1` intermittent
+    timeout in `mediaSeeking.spec.js:577` waiting `9s` for `Restart
+    from Beginning` under load); single-test rerun passed **`1/1`
+    (`8.5s`)**, and a subsequent **complete suite rerun passed `39/39`
+    (`2.0m`)** with no code changes.
+- **Deferred dependency improvement (no upgrade performed):**
+  - `multer@1.4.5-lts.2` emitted an npm deprecation warning noting
+    `Multer 1.x` vulnerabilities patched in `2.x`. Migration to Multer
+    `2.x` should be assessed in a dedicated future task (checking upload
+    middleware, error codes, and file-filter compatibility against the
+    backend test suite).
+- **Remaining hosting-dependent items & budget constraint:**
+  - **Strict `₹0` monthly hosting budget approved:** Hosting provider
+    and persistent storage solution remain undecided. Do not assume paid
+    persistent disk availability or implement a new storage architecture
+    until a `₹0`-compatible option is chosen and verified.
+  - Pending provider selection: Atlas connection string, exact public
+    HTTPS `CLIENT_URL`, verified `TRUST_PROXY` hop count, storage path
+    (`UPLOADS_DIR`), edge HTTP→HTTPS redirect, and live hosted
+    deployment verification.
 
 **Dependencies:** Phases 1 and 3.
 
 #### Task 6.2 --- Configure HTTPS and private audio delivery
 
-**Files to modify:** - `server/src/server.js` - Reverse-proxy/hosting
-configuration. - Deployment documentation.
+**Files to modify:** - `package.json` - `server/src/server.js` -
+`README.md` - `PROJECT_ROADMAP.md`
 
-**Work:** - \[ \] Configure HTTPS at the hosting/reverse-proxy layer. -
-\[ \] Ensure audio is delivered through authorized streaming routes
-only. - \[ \] Configure appropriate response/cache headers for private,
-self-destructing audio.
+**Files to create:** - `server/tests/frontendServing.test.js`
 
-**Testing/verification:** - \[ \] Verify HTTPS delivery. - \[ \] Verify
-unauthorized direct file access is blocked. - \[ \] Verify cache
-behavior does not undermine the intended privacy/lifecycle behavior.
+**Work:** - \[ \] Configure HTTPS at the hosting/reverse-proxy layer.
+*(App-level HTTPS guard and security headers verified locally; live
+hosting-layer HTTPS redirect and `TRUST_PROXY` verification remain
+pending Railway deployment.)* - \[x\] Ensure audio is delivered through
+authorized streaming routes only. - \[x\] Configure appropriate
+response/cache headers for private, self-destructing audio and
+production frontend serving (`client/dist`).
+
+**Testing/verification:** - \[ \] Verify HTTPS delivery. *(Local prod
+HTTPS guard/HSTS tests pass; live Railway HTTPS verification pending
+deployment.)* - \[x\] Verify unauthorized direct file access is
+blocked. - \[x\] Verify cache behavior does not undermine the intended
+privacy/lifecycle behavior.
+
+**Task 6.2 notes:**
+- **Approved hosting decisions (not configured or deployed yet):**
+  - **Railway free plan** selected for a single service hosting both
+    the React frontend (`client/dist`) and Express backend.
+  - **MongoDB Atlas** for note metadata.
+  - **Railway persistent volume** (targeting `500 MB`) for audio
+    recordings; retain existing filesystem-based storage and cleanup
+    workers.
+  - **Strict `₹0` monthly budget.**
+  - **UptimeRobot is not required initially.**
+  - Keep **Serverless** enabled where required by the free plan.
+  - Existing expiry-worker database traffic may prevent idle sleeping,
+    but this requires live verification after deployment.
+  - Monthly resource consumption, free-plan eligibility, persistent
+    volume availability, proxy topology (`TRUST_PROXY`), and uptime
+    require verification during deployment.
+  - Future storage expansion or migration to object storage is deferred.
+  - **Storage capacity protection and storage health monitoring** are
+    scheduled for **Task 6.3**.
+- **Implemented changes:**
+  - Updated `package.json` `install:client:ci` to `npm ci --include=dev
+    --prefix client` so Vite/Tailwind build tooling installs even when
+    a hosting provider sets `NODE_ENV=production`.
+  - Added `DEFAULT_CLIENT_DIST_DIR`, `assertValidFrontendBuild()`, and
+    `createFrontendMiddleware()` in `server/src/server.js`:
+    - Production-only static serving strictly from `client/dist` with
+      `index: false`, `dotfiles: 'ignore'`, `redirect: false`,
+      `fallthrough: true`.
+    - Protects `/api` and `/uploads` (case-insensitive, normalized,
+      decoded) from both static serving and SPA fallback even if
+      matching files exist inside `client/dist`; rejects malformed
+      encoding, null bytes, backslash/dot-segment traversal, and
+      dotfiles.
+    - `Cache-Control: no-cache` on `index.html` (both direct
+      `/index.html` and SPA fallback); `public, max-age=31536000,
+      immutable` only on fingerprinted `/assets/*` bundles; `public,
+      max-age=3600` on other non-fingerprinted static files; API
+      `/api/notes` responses remain `no-store` (`private, no-store` on
+      streams).
+    - `GET`/`HEAD` SPA fallback supports `/` and `/listen/:id` direct
+      visits/refreshes; missing assets, file-extension paths, and
+      non-`GET`/`HEAD` requests return `404` JSON (never SPA HTML).
+    - Validates `client/dist/index.html` is a readable regular file
+      (not missing, directory, or symlink) inside `client/dist` before
+      listening or starting workers in production; returns controlled
+      `503` JSON (`{ error: 'Frontend build unavailable' }`) with
+      `Cache-Control: no-store` if `index.html` becomes unavailable
+      after startup.
+    - `TRUST_PROXY` left unguessed pending live Railway verification.
+- **Verification results:**
+  - Real `NODE_ENV=production npm run build:prod` passed (`server`
+    prod-only `113` packages, `0` vulns; `client` `--include=dev` `50`
+    packages, `0` vulns; `vite build` `288ms`, `0` localhost URLs in
+    `client/dist/assets/*.js`).
+  - `server` devDependencies restored via `npm ci --prefix server`.
+  - `npm run lint --prefix client`: `0` errors, `1` pre-existing
+    warning (`src/App.jsx:22`).
+  - `npm audit --omit=dev` (`server` & `client`): `0` vulnerabilities.
+  - `npm test`: **`17/17` files, `191/191` tests passed** (`26.04s`,
+    including `9/9` new tests in `server/tests/frontendServing.test.js`).
+  - `npm run test:e2e`: Initial run passed `38/39` (`1` timeout in
+    `mediaSeeking.spec.js:653`). **Fixed pre-existing test race** in
+    `client/tests/e2e/mediaSeeking.spec.js`: added `await
+    expect(page.getByTitle('Pause Note')).toBeVisible();` before
+    `window.__triggerStalledSeek()` in both `:577` and `:654` (matching
+    test `#19`, line `545`). Subsequent verification passed **`6/6`
+    (`--repeat-each=3`, `53.0s`)** and the **complete E2E suite passed
+    `39/39` (`1.9m`)**.
+  - **Code-side Task 6.2 verification is complete** (`191/191` backend
+    tests, `39/39` E2E tests, real `NODE_ENV=production` build, lint,
+    production audits, `git diff --check`, and isolation all passing).
+    **Live Railway deployment verification** (HTTPS redirect, exact
+    `TRUST_PROXY` hop count, persistent `500 MB` volume, Serverless
+    behavior) remains pending actual deployment.
 
 **Dependencies:** Tasks 1.1 and 3.5.
 
 #### Task 6.3 --- Add basic monitoring and operational health information
 
 **Files to create:** - `server/src/middleware/requestLogger.js` -
-`server/src/services/healthService.js`
+`server/src/services/storageService.js` -
+`server/src/services/healthService.js` -
+`server/tests/monitoringAndStorage.test.js`
 
-**Files to modify:** - `server/src/server.js`
+**Files to modify:** - `server/src/server.js` -
+`server/src/routes/noteRoutes.js` -
+`server/src/controllers/noteController.js` -
+`server/src/middleware/upload.js` - `server/src/config/db.js` -
+`server/src/services/expiryService.js` -
+`server/src/services/noteLifecycleService.js` -
+`client/src/pages/Home.jsx` - `client/tests/e2e/errorStates.spec.js` -
+`server/.env.example` - `README.md`
 
-**Work:** - \[ \] Add structured request/error logging. - \[ \] Avoid
-logging raw capabilities, secrets, or sensitive audio information. - \[
-\] Report database and storage health. - \[ \] Monitor errors, storage
+**Work:** - \[x\] Add structured request/error logging. - \[x\] Avoid
+logging raw capabilities, secrets, or sensitive audio information. - \[x\]
+Report database and storage health. - \[x\] Monitor errors, storage
 usage, and database availability.
 
-**Testing/verification:** - \[ \] Verify useful request/error logs are
-emitted. - \[ \] Verify secrets are not present in logs. - \[ \] Verify
-health information reflects database/storage availability. - \[ \]
+**Testing/verification:** - \[x\] Verify useful request/error logs are
+emitted. - \[x\] Verify secrets are not present in logs. - \[x\] Verify
+health information reflects database/storage availability. - \[x\]
 Verify monitoring failures do not expose sensitive details.
+
+**Task 6.3 notes:**
+- **Storage readiness (`storageService.js`, `upload.js`, `server.js`):**
+  - Removed import-time `fs.mkdirSync` from `server/src/middleware/upload.js`.
+  - Added startup `verifyUploadsDir()` in `server/src/server.js` (when
+    `NODE_ENV === 'production'` or `REQUIRE_UPLOADS_DIR=true`) with a
+    unique temporary write probe (`wx`, unlinked in `finally`).
+  - With `REQUIRE_UPLOADS_DIR=true`, missing/non-directory/unwritable
+    `UPLOADS_DIR` fails startup and runtime uploads (`503`) without
+    silently recreating an ephemeral folder. Local dev and isolated tests
+    keep default recursive creation when `REQUIRE_UPLOADS_DIR=false`.
+  - *Limitation:* Directory existence and writability alone do not prove
+    a persistent volume is mounted; actual Railway volume mounting must
+    be verified manually during deployment.
+- **Storage capacity protection (`storageService.js`, `noteRoutes.js`, `noteController.js`):**
+  - Validated env defaults (all `*_MB` explicitly MiB):
+    `STORAGE_BUDGET_MB=400`, `MIN_FREE_DISK_MB=50`,
+    `HEALTH_CACHE_TTL_MS=30000`, `REQUIRE_UPLOADS_DIR=false`.
+  - Mounted `reserveUploadSpace` strictly between `uploadLimiter` and
+    Multer (`handleAudioUpload` wrapper) on `POST /api/notes` only.
+  - Performs synchronous atomic budget + `statfs` check and `25 MiB`
+    reservation increment with no `await` gap; excludes active uploads
+    from directory scans to avoid double-counting while accounting for
+    existing recordings, orphan files, and stale partial files.
+  - Uses `accountingEpoch` to prevent stale async scans from overwriting
+    newer accounting changes; holds reservations while Multer/controller
+    can still write; releases exactly once on success, validation error,
+    Multer error, DB failure, or abort; invalidates cache after physical
+    deletions (`noteLifecycleService.js`, `expiryService.js`).
+  - Distinguishes `freeBytes === 0` (`507 full`), genuinely unsupported
+    `statfs` (`ENOSYS`/`ENOTSUP`/`EOPNOTSUPP`), and genuine FS errors
+    (`503 unavailable`). Handles runtime `ENOSPC`/`EDQUOT` as `507`.
+  - Existing playback, completion, revocation, expiry, and orphan
+    cleanup remain fully operational when uploads return `507`.
+- **Health endpoint (`healthService.js`):**
+  - Cached (`HEALTH_CACHE_TTL_MS`), coalesced storage health check using
+    the same `evaluateStorageAdmission()` logic as upload admission.
+  - Returns `200 ok` (healthy or `>= 80%` capacity warning), `200
+    degraded` (`storage.status: 'full'`, including write-probe `ENOSPC`,
+    so existing ops keep running without restart loops), or `503
+    unavailable` (DB disconnected or storage genuinely unavailable).
+  - Public body contains zero paths, exact byte counts, disk sizes,
+    credentials, raw errors, or note IDs.
+- **Structured, secret-safe logging (`requestLogger.js`, audited files):**
+  - Server-generated `requestId`, method, redacted route template
+    (`/api/notes/[redacted]`, `/listen/[redacted]`, `/[invalid]`,
+    `/[blocked]`, `/[other]`), status, and duration; skips routine
+    healthy `/api/health` and `/assets/*` hits.
+  - Audited `db.js`, `noteController.js`, `expiryService.js` (removed
+    raw `customId`, `entry.name`, and paths; added in-memory last-sweep
+    summaries via `getCleanupWorkerStatus()`), `noteLifecycleService.js`,
+    and `server.js` global error handler using controlled
+    `sanitizeErrorMeta()`.
+- **Frontend `507` UX (`client/src/pages/Home.jsx`, `errorStates.spec.js`):**
+  - Explicit `507` message preserves the recording in the current tab
+    (without claiming persistence across refresh/tab close), does not
+    auto-retry, and omits the duplicate-creation warning.
+- **Verification results:**
+  - Real `NODE_ENV=production npm run build:prod` passed (`server`
+    prod-only `113` packages, `0` vulns; `client` `--include=dev` `50`
+    packages, `0` vulns; `vite build` `285ms`).
+  - `server` devDependencies restored (`npm ci --prefix server`).
+  - `npm run lint --prefix client`: `0` errors, `1` pre-existing
+    warning (`src/App.jsx:22`).
+  - `npm audit --omit=dev` (`server` & `client`): `0` vulnerabilities.
+  - `npm test`: **`18/18` files, `201/201` tests passed** (`27.24s`,
+    including **`10/10`** new tests in
+    `server/tests/monitoringAndStorage.test.js`). *(Initial run caught
+    `85 + 25 = 110 > 100 MiB` in the warning-tier test; updated to
+    `325 + 25 = 350 <= 400 MiB`.)*
+  - `npm run test:e2e`: **`40/40` passed (`1.9m`)**, including new `507`
+    no-duplicate-warning + manual retry test.
+  - `git diff --check`: exit `0`; isolation verified (`vapormic_test` &
+    `vapormic_e2e` absent, `vapormic.notes` `11` docs / `11` `.webm` +
+    `.gitkeep`, `0` temp entries, ports `4175`/`5055` free).
+- **Pending live Railway verification:** Actual volume mounting at
+  `UPLOADS_DIR`, `REQUIRE_UPLOADS_DIR=true`, `statfs` reporting accuracy
+  on Railway's mounted filesystem, Railway healthcheck behavior on `200
+  degraded`, `TRUST_PROXY` hop count, and Serverless idle-sleep
+  interaction with cleanup workers.
 
 **Dependencies:** Tasks 1.3, 3.5, and 6.1.
 
@@ -2006,22 +2250,94 @@ Verify monitoring failures do not expose sensitive details.
 
 **Files to create:** - `docs/deployment.md` - `docs/operations.md`
 
-**Work:** - \[ \] Document clean deployment from required environment
-variables. - \[ \] Document database and file-storage requirements. - \[
-\] Document lifecycle/expiry behavior and recovery. - \[ \] Document
+**Files to modify:** - `server/src/controllers/noteController.js` -
+`server/tests/monitoringAndStorage.test.js` - `README.md` -
+`PROJECT_ROADMAP.md`
+
+**Work:** - \[x\] Document clean deployment from required environment
+variables. - \[x\] Document database and file-storage requirements. - \[x\]
+Document lifecycle/expiry behavior and recovery. - \[x\] Document
 health checks, logs, storage monitoring, and operational recovery.
 
 **Testing/verification:** - \[ \] Follow the deployment guide from a
-clean environment. - \[ \] Verify operational instructions against the
-running application. - \[ \] Confirm documented configuration matches
-the actual deployment.
+clean environment. *(Pending actual live MongoDB Atlas + Railway
+deployment.)* - \[ \] Verify operational instructions against the
+running application. *(Code-side verified locally; live deployment
+verification pending.)* - \[ \] Confirm documented configuration matches
+the actual deployment. *(Pending live deployment.)*
+
+**Task 6.4 notes:**
+- **Created documentation:**
+  - `docs/deployment.md`: Node `^22.12.0`, Atlas setup (dedicated
+    least-privilege credentials), Railway single-service / single-instance
+    deployment (`npm run build:prod` / `npm run server:start`), complete
+    `11`-variable table, persistent volume mounting & mount verification,
+    HTTPS / `TRUST_PROXY` verification without guessing hop count,
+    healthcheck config, secret management, and live verification
+    checklist. Clearly separates *locally verified* from *pending live
+    verification* with no unverified provider/billing guarantees.
+  - `docs/operations.md`: single-instance constraints, `400 MiB` budget /
+    `50 MiB` free-space `507` behavior, health statuses (`200 ok`, `200
+    degraded`, `503 unavailable`), expiry/orphan workers, structured
+    secret-safe logs, `₹0` monthly budget safeguards, restart/redeploy/
+    rollback procedures, troubleshooting, persistent data safety, and
+    deferred maintenance/scaling items.
+- **Minor `507` safety correction (`server/src/controllers/noteController.js`):**
+  - Added `saveAttempted` tracking and `isAmbiguousSaveError()`
+    (`MongoNetworkError`, `MongoNetworkTimeoutError`,
+    `MongoWriteConcernError`).
+  - Returns **`507`** **only** when `!saveAttempted &&
+    isCapacityError(error)` (guaranteed pre-save non-creation).
+  - Errors during or after `newNote.save()` always return **`500`** so
+    the frontend keeps `DUPLICATE_RISK_WARNING`.
+  - Preserves uploaded audio on disk (and accounts `retainedBytes`) on
+    post-save failures (`noteSaved === true`) and ambiguous MongoDB
+    network/write-concern errors where commit may have succeeded;
+    continues cleaning up on confirmed non-commit rejections.
+- **Verification results:**
+  - Real `NODE_ENV=production npm run build:prod` passed (`server`
+    prod-only `113` packages, `0` vulns; `client` `--include=dev` `50`
+    packages, `0` vulns; `vite build` `298ms`).
+  - `server` devDependencies restored (`npm ci --prefix server`).
+  - `npm run lint --prefix client`: `0` errors, `1` pre-existing
+    warning (`src/App.jsx:22`).
+  - `npm audit --omit=dev` (`server` & `client`): `0` vulnerabilities.
+  - Focused regression (`monitoringAndStorage.test.js`): **`1/1` file,
+    `11/11` tests passed** (`1.21s`).
+  - Complete backend suite (`npm test`): **`18/18` files, `202/202`
+    tests passed** (`27.71s`).
+  - Complete Playwright E2E (`npm run test:e2e`): **`40/40` passed
+    (`2.0m`)**.
+  - `git diff --check`: exit `0`; untracked whitespace/secrets audit
+    clean; isolation verified (`vapormic_test` & `vapormic_e2e` absent,
+    `vapormic.notes` `11` docs / `11` `.webm` + `.gitkeep`, `0` temp
+    entries, ports `4175`/`5055` free).
+- **Deferred improvements retained:**
+  - Optional Task `6.3` test gaps: live aborted TCP socket mid-Multer
+    upload test, Multer `LIMIT_FILE_SIZE` (`413`) `reservedBytes === 0`
+    test, direct `POST /complete` / `runExpirySweep()` test while at
+    `507`, and direct post-`201` `cachedUsedBytes` assertion.
+  - `multer@1.4.5-lts.2` → `2.x` migration assessment.
+  - WebM container finalization (optional future enhancement for
+    conditional seeking & Brave freeze).
+  - Upload idempotency keys, real-time revocation push, and Phase `7`
+    object storage / multi-instance scaling.
+- **Not yet deployed / pending live verification:** Railway free-plan
+  eligibility, billing/credits terms, `500 MB` persistent volume
+  availability & mount verification, Atlas connectivity, edge
+  HTTP→HTTPS redirect, exact `TRUST_PROXY` hop count, `statfs` accuracy
+  on mounted volume, Railway healthcheck behavior on `200 degraded`, and
+  Serverless idle-sleep interaction with the `60s` expiry worker.
 
 **Dependencies:** Tasks 6.1--6.3 and Phase 5 completion.
 
-**Phase 6 exit criteria:** - \[ \] Production configuration is
-validated. - \[ \] HTTPS and private audio delivery are configured. - \[
-\] Basic monitoring is available. - \[ \] Deployment and operations
-procedures are documented and tested.
+**Phase 6 exit criteria:** - \[x\] Production configuration is
+validated. *(Code-side complete; live env vars pending deployment.)* -
+\[ \] HTTPS and private audio delivery are configured. *(Code-side
+complete; live Railway edge HTTPS & `TRUST_PROXY` verification pending
+deployment.)* - \[x\] Basic monitoring is available. - \[ \] Deployment
+and operations procedures are documented and tested. *(Docs created &
+code-side verified; live deployment walk-through pending.)*
 
 ### Phase 7 --- Measurement-driven scaling
 

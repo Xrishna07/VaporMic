@@ -11,6 +11,7 @@ import {
   getSupportedAudioFormat,
   SUPPORTED_CONTENT_TYPES
 } from '../config/audioFormats.js';
+import { isUploadsDirRequired } from '../services/storageService.js';
 
 const createUnsupportedFormatError = () => {
   const err = new Error(
@@ -22,14 +23,22 @@ const createUnsupportedFormatError = () => {
 
 const ensureUploadsDir = () => {
   const uploadsDir = getUploadsDir();
+  if (isUploadsDirRequired(process.env)) {
+    // Never silently recreate a missing required production directory
+    const stat = fs.lstatSync(uploadsDir);
+    if (!stat.isDirectory() || stat.isSymbolicLink()) {
+      const err = new Error('Storage is currently unavailable.');
+      err.code = 'ENOTDIR';
+      err.status = 503;
+      throw err;
+    }
+    return uploadsDir;
+  }
   if (!fs.existsSync(uploadsDir)) {
     fs.mkdirSync(uploadsDir, { recursive: true });
   }
   return uploadsDir;
 };
-
-// Ensure uploads directory exists on startup
-ensureUploadsDir();
 
 const storage = multer.diskStorage({
   destination: (req, file, cb) => {

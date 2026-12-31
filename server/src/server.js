@@ -1,15 +1,26 @@
 import express from 'express';
 import cors from 'cors';
 import dotenv from 'dotenv';
+import fs from 'fs';
 import multer from 'multer';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import {
   connectDB,
   disconnectDB,
-  getDatabaseStatus,
   isDatabaseReady
 } from './config/db.js';
+import { getUploadsDir } from './config/paths.js';
+import {
+  requestLogger,
+  sanitizeErrorMeta
+} from './middleware/requestLogger.js';
+import {
+  isCapacityError,
+  parseStorageConfig,
+  verifyUploadsDir
+} from './services/storageService.js';
+import { getHealthReport } from './services/healthService.js';
 import {
   DEFAULT_EXPIRY_BATCH_SIZE,
   DEFAULT_EXPIRY_INTERVAL_MS,
@@ -29,6 +40,195 @@ dotenv.config();
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+
+export const DEFAULT_CLIENT_DIST_DIR = path.resolve(__dirname, '../../client/dist');
+const FINGERPRINTED_ASSET_PATTERN = /^\/assets\/.+-[A-Za-z0-9_-]{8,}\.[A-Za-z0-9]+$/;
+const RESERVED_PREFIX_PATTERN = /^\/(api|uploads)(\/|$)/i;
+
+/**
+ * Normalize and strictly validate a raw request URL path before static asset
+ * lookup or SPA fallback. Returns null on malformed percent-encoding, null
+ * bytes, traversal segments, dot-segments, or dotfiles so protected paths can
+ * never fall through to static serving or index.html.
+ */
+const normalizeRequestPathForPolicy = (rawUrlPath) => {
+  if (typeof rawUrlPath !== 'string' || rawUrlPath.length === 0) {
+    return null;
+  }
+
+  const queryIndex = rawUrlPath.indexOf('?');
+  let decoded = queryIndex === -1 ? rawUrlPath : rawUrlPath.slice(0, queryIndex);
+
+  for (let i = 0; i < 5; i += 1) {
+    let nextDecoded;
+    try {
+      nextDecoded = decodeURIComponent(decoded);
+    } catch {
+      return null;
+    }
+    if (nextDecoded === decoded) break;
+    decoded = nextDecoded;
+    if (i === 4) {
+      // Reject excessively nested encoding attempts
+      return null;
+    }
+  }
+
+  if (decoded.includes('\0')) {
+    return null;
+  }
+
+  const normalizedSlashes = decoded.replace(/\\/g, '/');
+  const rawSegments = normalizedSlashes.split('/');
+  const cleanSegments = [];
+
+  for (const segment of rawSegments) {
+    if (segment.length === 0) continue;
+    if (segment === '.' || segment === '..' || segment.startsWith('.')) {
+      return null;
+    }
+    cleanSegments.push(segment);
+  }
+
+  return `/${cleanSegments.join('/')}`;
+};
+
+const isReservedBackendPath = (normalizedPath) =>
+  RESERVED_PREFIX_PATTERN.test(normalizedPath);
+
+/**
+ * Verify that `<distDir>/index.html` is a readable regular file contained
+ * inside `distDir` (not a directory, symlink, or missing file).
+ */
+export const assertValidFrontendBuild = (distDir = DEFAULT_CLIENT_DIST_DIR) => {
+  if (typeof distDir !== 'string' || distDir.trim().length === 0) {
+    throw new Error('Invalid frontend build directory configuration.');
+  }
+
+  const resolvedDist = path.resolve(distDir);
+  const indexPath = path.resolve(resolvedDist, 'index.html');
+
+  let distReal;
+  let indexStat;
+  let indexReal;
+
+  try {
+    distReal = fs.realpathSync(resolvedDist);
+    indexStat = fs.lstatSync(indexPath);
+  } catch {
+    throw new Error(
+      'Production frontend build is missing (client/dist/index.html). Run "npm run build:prod" before starting in production.'
+    );
+  }
+
+  if (!indexStat.isFile() || indexStat.isSymbolicLink()) {
+    throw new Error('Production frontend index.html must be a regular file.');
+  }
+
+  try {
+    fs.accessSync(indexPath, fs.constants.R_OK);
+    indexReal = fs.realpathSync(indexPath);
+  } catch {
+    throw new Error('Production frontend index.html is not readable.');
+  }
+
+  const normDist = process.platform === 'win32' ? distReal.toLowerCase() : distReal;
+  const normIndex = process.platform === 'win32' ? indexReal.toLowerCase() : indexReal;
+  if (!normIndex.startsWith(normDist + path.sep)) {
+    throw new Error('Production frontend index.html must reside inside client/dist.');
+  }
+
+  return { resolvedDist, indexPath: indexReal };
+};
+
+/**
+ * Create production-only middleware serving the built React frontend strictly
+ * from `distDir`, protecting /api and /uploads, rejecting dotfiles/traversal,
+ * applying immutable caching only to fingerprinted Vite assets, no-cache on
+ * index.html, and GET/HEAD SPA fallback with controlled 503 if index vanishes.
+ */
+export const createFrontendMiddleware = (distDir = DEFAULT_CLIENT_DIST_DIR) => {
+  const resolvedDist = path.resolve(distDir);
+
+  const staticHandler = express.static(resolvedDist, {
+    index: false,
+    dotfiles: 'ignore',
+    redirect: false,
+    fallthrough: true,
+    setHeaders: (res, filePath) => {
+      const relative = path.relative(resolvedDist, filePath).replace(/\\/g, '/');
+      if (relative.toLowerCase() === 'index.html') {
+        res.setHeader('Cache-Control', 'no-cache');
+      } else if (FINGERPRINTED_ASSET_PATTERN.test(`/${relative}`)) {
+        res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+      } else {
+        res.setHeader('Cache-Control', 'public, max-age=3600');
+      }
+    }
+  });
+
+  const router = express.Router();
+
+  router.use((req, res, next) => {
+    if (process.env.NODE_ENV !== 'production') {
+      return next();
+    }
+
+    const normalizedPath = normalizeRequestPathForPolicy(req.originalUrl || req.path);
+    if (!normalizedPath || isReservedBackendPath(normalizedPath)) {
+      // Never serve static files or SPA HTML for reserved, malformed, traversal, or dotfile paths
+      return next();
+    }
+
+    // Store normalized path on res.locals for downstream SPA fallback check
+    res.locals.normalizedFrontendPath = normalizedPath;
+    return staticHandler(req, res, next);
+  });
+
+  router.use((req, res, next) => {
+    if (process.env.NODE_ENV !== 'production') {
+      return next();
+    }
+
+    const normalizedPath = res.locals.normalizedFrontendPath;
+    if (!normalizedPath) {
+      return next();
+    }
+
+    // Non-GET/HEAD requests must never receive SPA HTML
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      return next();
+    }
+
+    // Never return SPA HTML for missing hashed assets or any file-extension path
+    const lowerPath = normalizedPath.toLowerCase();
+    if (
+      lowerPath === '/assets' ||
+      lowerPath.startsWith('/assets/') ||
+      (path.posix.extname(normalizedPath) !== '' && lowerPath !== '/index.html')
+    ) {
+      return next();
+    }
+
+    let indexPath;
+    try {
+      ({ indexPath } = assertValidFrontendBuild(resolvedDist));
+    } catch {
+      res.setHeader('Cache-Control', 'no-store');
+      return res.status(503).json({ error: 'Frontend build unavailable' });
+    }
+
+    res.setHeader('Cache-Control', 'no-cache');
+    return res.sendFile(indexPath, (err) => {
+      if (err && !res.headersSent) {
+        res.setHeader('Cache-Control', 'no-store');
+        res.status(503).json({ error: 'Frontend build unavailable' });
+      }
+    });
+  });
+
+  return router;
+};
 
 /**
  * Parse and strictly validate TRUST_PROXY configuration.
@@ -146,6 +346,7 @@ export const validateProductionConfig = (env = process.env) => {
     clientUrl: env.CLIENT_URL,
     nodeEnv: env.NODE_ENV
   });
+  const storageConfig = parseStorageConfig(env);
 
   if (env.NODE_ENV === 'production') {
     const uri = typeof env.MONGODB_URI === 'string' ? env.MONGODB_URI.trim() : '';
@@ -156,7 +357,7 @@ export const validateProductionConfig = (env = process.env) => {
     }
   }
 
-  return { trustProxy, allowedOrigins };
+  return { trustProxy, allowedOrigins, storageConfig };
 };
 
 const app = express();
@@ -177,6 +378,9 @@ let activeServer = null;
 let activeCleanupTimer = null;
 let activeExpiryTimer = null;
 let shutdownPromise = null;
+
+// Structured, secret-safe HTTP request logging (redacts note IDs & /listen/:id)
+app.use(requestLogger);
 
 // Zero-dependency API security headers middleware.
 // Note: Equivalent headers for the frontend HTML document must be configured
@@ -266,18 +470,33 @@ app.use('/api/notes', requireDatabaseReady);
 app.use('/api', noteRoutes);
 
 // Health / readiness check endpoint (accessible even when MongoDB is unavailable)
-app.get('/api/health', (req, res) => {
-  const ready = isDatabaseReady();
-  const statusCode = ready ? 200 : 503;
-
-  res.status(statusCode).json({
-    status: ready ? 'ok' : 'unavailable',
-    app: 'VaporMic API',
-    database: getDatabaseStatus(),
-    uptime: process.uptime(),
-    timestamp: new Date().toISOString()
-  });
+app.get('/api/health', async (req, res) => {
+  try {
+    const { httpStatus, body } = await getHealthReport();
+    return res.status(httpStatus).json(body);
+  } catch (error) {
+    const meta = sanitizeErrorMeta(error);
+    console.error(
+      JSON.stringify({
+        level: 'error',
+        event: 'health_check_error',
+        errorName: meta.name,
+        errorCode: meta.code
+      })
+    );
+    return res.status(503).json({
+      status: 'unavailable',
+      app: 'VaporMic API',
+      database: 'unknown',
+      storage: { status: 'unavailable', writable: false, capacity: 'unknown' },
+      uptime: process.uptime(),
+      timestamp: new Date().toISOString()
+    });
+  }
 });
+
+// Production-only frontend static serving and SPA fallback from client/dist
+app.use(createFrontendMiddleware(DEFAULT_CLIENT_DIST_DIR));
 
 // 404 handler
 app.use((req, res) => {
@@ -296,24 +515,97 @@ app.use((err, req, res, next) => {
       err.code === 'LIMIT_FILE_SIZE'
         ? 'File too large. Maximum allowed size is 25 MB.'
         : err.message || 'Invalid file upload request';
-    console.warn(`[Upload Error] ${status}: ${message}`);
+    const meta = sanitizeErrorMeta(err);
+    console.warn(
+      JSON.stringify({
+        level: 'warn',
+        event: 'multer_upload_error',
+        requestId: res.locals.requestId,
+        status,
+        errorName: meta.name,
+        errorCode: meta.code
+      })
+    );
     return res.status(status).json({ error: message });
   }
 
   if (err instanceof SyntaxError && err.status === 400 && 'body' in err) {
-    console.warn('[Request Error] 400: Invalid JSON payload');
+    console.warn(
+      JSON.stringify({
+        level: 'warn',
+        event: 'invalid_json_error',
+        requestId: res.locals.requestId
+      })
+    );
     return res.status(400).json({ error: 'Invalid JSON payload' });
+  }
+
+  if (isCapacityError(err)) {
+    const meta = sanitizeErrorMeta(err);
+    console.warn(
+      JSON.stringify({
+        level: 'warn',
+        event: 'storage_capacity_error',
+        requestId: res.locals.requestId,
+        errorName: meta.name,
+        errorCode: meta.code
+      })
+    );
+    res.setHeader('Cache-Control', 'no-store');
+    return res.status(507).json({
+      error: 'Storage is temporarily full. Please try again later.'
+    });
+  }
+
+  if (
+    err &&
+    typeof err.code === 'string' &&
+    (err.code === 'ENOENT' || err.code === 'ENOTDIR' || err.code === 'EACCES' || err.code === 'EROFS')
+  ) {
+    const meta = sanitizeErrorMeta(err);
+    console.error(
+      JSON.stringify({
+        level: 'error',
+        event: 'storage_unavailable_error',
+        requestId: res.locals.requestId,
+        errorName: meta.name,
+        errorCode: meta.code
+      })
+    );
+    res.setHeader('Cache-Control', 'no-store');
+    return res.status(503).json({
+      error: 'Storage is currently unavailable. Please try again shortly.'
+    });
   }
 
   const status = Number.isInteger(err.status) ? err.status : 500;
   if (status >= 400 && status < 500) {
-    console.warn(`[Client Error] ${status}: ${err.message || 'Request rejected'}`);
+    const meta = sanitizeErrorMeta(err);
+    console.warn(
+      JSON.stringify({
+        level: 'warn',
+        event: 'client_error',
+        requestId: res.locals.requestId,
+        status,
+        errorName: meta.name,
+        errorCode: meta.code
+      })
+    );
     return res.status(status).json({
       error: err.message || 'Bad Request'
     });
   }
 
-  console.error('[Unhandled Error]', err);
+  const meta = sanitizeErrorMeta(err);
+  console.error(
+    JSON.stringify({
+      level: 'error',
+      event: 'unhandled_error',
+      requestId: res.locals.requestId,
+      errorName: meta.name,
+      errorCode: meta.code
+    })
+  );
   return res.status(500).json({
     error: 'Internal Server Error'
   });
@@ -325,16 +617,28 @@ export const cleanupOrphanFiles = (options) => runOrphanRecovery(options);
 export const startServer = async ({
   port = PORT,
   uri,
+  clientDistDir = DEFAULT_CLIENT_DIST_DIR,
+  uploadsDir = getUploadsDir(),
   cleanupIntervalMs = DEFAULT_ORPHAN_INTERVAL_MS,
   orphanGracePeriodMs = DEFAULT_ORPHAN_GRACE_PERIOD_MS,
   expiryIntervalMs = DEFAULT_EXPIRY_INTERVAL_MS,
   expiryBatchSize = DEFAULT_EXPIRY_BATCH_SIZE
 } = {}) => {
   // Validate production configuration BEFORE connecting to MongoDB, listening, or starting workers
-  validateProductionConfig({
+  const { allowedOrigins, storageConfig } = validateProductionConfig({
     ...process.env,
     ...(uri !== undefined ? { MONGODB_URI: uri } : {})
   });
+
+  // Fail fast in production if client/dist/index.html is missing, non-regular, or unreadable
+  if (process.env.NODE_ENV === 'production') {
+    assertValidFrontendBuild(clientDistDir);
+  }
+
+  // Validate upload directory readiness before starting listener or cleanup workers
+  if (process.env.NODE_ENV === 'production' || storageConfig.requireUploadsDir) {
+    await verifyUploadsDir({ env: process.env, uploadsDir });
+  }
 
   // Ensure MongoDB is connected and legacy TTL index is migrated before listening or starting workers
   await connectDB(uri);
@@ -382,8 +686,15 @@ export const startServer = async ({
 
   const address = server.address();
   const boundPort = typeof address === 'object' && address ? address.port : port;
-  console.log(`[VaporMic Server] Running on http://localhost:${boundPort}`);
-  console.log(`[VaporMic Server] Allowed Client URL: ${CLIENT_URL}`);
+  if (process.env.NODE_ENV === 'production') {
+    console.log(`[VaporMic Server] Listening on port ${boundPort} (production)`);
+    console.log(
+      `[VaporMic Server] Allowed HTTPS origins (${allowedOrigins.length}): ${allowedOrigins.join(', ')}`
+    );
+  } else {
+    console.log(`[VaporMic Server] Running on http://localhost:${boundPort}`);
+    console.log(`[VaporMic Server] Allowed Client URL: ${CLIENT_URL}`);
+  }
 
   return { server, cleanupTimer, expiryTimer };
 };

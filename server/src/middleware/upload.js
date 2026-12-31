@@ -1,35 +1,82 @@
 import multer from 'multer';
-import path from 'path';
 import fs from 'fs';
-import { fileURLToPath } from 'url';
 import { nanoid } from 'nanoid';
+import {
+  getUploadsDir,
+  trackActiveUpload,
+  untrackActiveUpload
+} from '../config/paths.js';
+import {
+  MAX_FILE_SIZE_BYTES,
+  getSupportedAudioFormat,
+  SUPPORTED_CONTENT_TYPES
+} from '../config/audioFormats.js';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-const uploadsDir = path.resolve(__dirname, '../../uploads');
+const createUnsupportedFormatError = () => {
+  const err = new Error(
+    `Unsupported audio format. Allowed formats: ${SUPPORTED_CONTENT_TYPES.join(', ')}`
+  );
+  err.status = 415;
+  return err;
+};
 
-// Ensure uploads directory exists
-if (!fs.existsSync(uploadsDir)) {
-  fs.mkdirSync(uploadsDir, { recursive: true });
-}
+const ensureUploadsDir = () => {
+  const uploadsDir = getUploadsDir();
+  if (!fs.existsSync(uploadsDir)) {
+    fs.mkdirSync(uploadsDir, { recursive: true });
+  }
+  return uploadsDir;
+};
+
+// Ensure uploads directory exists on startup
+ensureUploadsDir();
 
 const storage = multer.diskStorage({
   destination: (req, file, cb) => {
-    cb(null, uploadsDir);
+    try {
+      cb(null, ensureUploadsDir());
+    } catch (err) {
+      cb(err);
+    }
   },
   filename: (req, file, cb) => {
-    const ext = path.extname(file.originalname) || '.webm';
-    const uniqueName = `note-${Date.now()}-${nanoid(6)}${ext}`;
+    // Derive extension exclusively from the validated server-side MIME mapping
+    const format = file.audioFormat || getSupportedAudioFormat(file.mimetype);
+    if (!format) {
+      return cb(createUnsupportedFormatError());
+    }
+    const uniqueName = `note-${Date.now()}-${nanoid(6)}${format.extension}`;
+    trackActiveUpload(uniqueName);
+
+    let released = false;
+    const releaseUploadTracking = () => {
+      if (released) return;
+      released = true;
+      untrackActiveUpload(uniqueName);
+    };
+
+    file.releaseUploadTracking = releaseUploadTracking;
+
+    // Ensure tracking is cleared on normal completion, error responses, or aborted uploads
+    if (req.res && typeof req.res.once === 'function') {
+      req.res.once('finish', releaseUploadTracking);
+      req.res.once('close', releaseUploadTracking);
+    }
+    if (typeof req.once === 'function') {
+      req.once('aborted', releaseUploadTracking);
+    }
+
     cb(null, uniqueName);
   }
 });
 
 const fileFilter = (req, file, cb) => {
-  // Accept audio mime types
-  if (file.mimetype.startsWith('audio/') || file.mimetype === 'video/webm' || file.mimetype === 'application/octet-stream') {
+  const format = getSupportedAudioFormat(file.mimetype);
+  if (format) {
+    file.audioFormat = format;
     cb(null, true);
   } else {
-    cb(new Error('Only audio files are allowed'), false);
+    cb(createUnsupportedFormatError(), false);
   }
 };
 
@@ -37,7 +84,7 @@ export const upload = multer({
   storage,
   fileFilter,
   limits: {
-    fileSize: 25 * 1024 * 1024 // 25 MB max limit
+    fileSize: MAX_FILE_SIZE_BYTES // Centralized 25 MB limit
   }
 });
 

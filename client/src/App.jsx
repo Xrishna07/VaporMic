@@ -19,7 +19,7 @@ function App() {
         </main>
 
         <footer className="border-t border-zinc-900 bg-zinc-950/60 py-4 px-6 text-center text-xs text-zinc-600">
-          <p>© {new Date().getFullYear()} VaporMic • Ephemeral, zero-knowledge voice notes.</p>
+          <p>© {new Date().getFullYear()} VaporMic • Temporary, single-listen voice notes.</p>
         </footer>
       </div>
     </Router>

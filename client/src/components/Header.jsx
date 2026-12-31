@@ -29,15 +29,15 @@ export default function Header() {
         <div className="flex items-center gap-3 text-xs text-zinc-400">
           <div className="hidden sm:flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-zinc-900 border border-zinc-800 text-zinc-400">
             <Flame className="w-3.5 h-3.5 text-rose-500" />
-            <span>Play-Once Burn</span>
+            <span>Single-Listen</span>
           </div>
           <div className="hidden sm:flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-zinc-900 border border-zinc-800 text-zinc-400">
             <Clock className="w-3.5 h-3.5 text-amber-500" />
-            <span>24h TTL</span>
+            <span>24h Expiry</span>
           </div>
           <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-950/40 border border-emerald-800/50 text-emerald-400 font-medium">
             <Shield className="w-3.5 h-3.5 text-emerald-400" />
-            <span>Zero Retention</span>
+            <span>Auto-Expiring</span>
           </div>
         </div>
       </div>

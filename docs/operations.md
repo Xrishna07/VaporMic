@@ -77,11 +77,18 @@ VaporMic logs compact single-line JSON events to stdout/stderr (viewable in Rail
 
 ## 6. Monthly Resource Monitoring & Strict `₹0` Budget Safeguards
 
-Check Railway and MongoDB Atlas dashboards periodically (no external monitoring SaaS needed initially):
-- **Railway:** Track compute hours/CPU/RAM, outbound egress, and attached volume usage against current free-plan limits.
-  - Remember: the `60s` expiry worker keeps issuing lightweight MongoDB queries — verify live whether this prevents Serverless idle sleeping and affects your monthly allowance.
-- **MongoDB Atlas:** Track storage, connections, and operation counts inside your cluster's free-tier allowance.
+### Observed Initial Railway Metrics (`https://vapormic-app-production.up.railway.app/`)
+- **Typical CPU:** ~`0.002–0.004` cores
+- **Typical RAM:** ~`70–82 MB`
+- **Disk usage:** ~`33 MB`
+- **HTTP requests observed:** `259`
+- **Response times:** avg `126 ms`, median `72.8 ms`, p90 `143 ms`, p99 `981 ms`
+
+### Plan & Ongoing Monitoring
+- **Current plan:** Railway **Trial Plan** with `$5` credits and no payment method. Recurring free hosting eligibility and post-trial transition must be confirmed; permanent free hosting is **not** guaranteed.
+- **Railway & Atlas dashboards:** Track compute hours/CPU/RAM, outbound egress, volume usage, Atlas storage/connections, and whether the `60s` expiry worker prevents Serverless idle sleeping.
 - **Quick guardrails:** Keep `MAX_FILE_SIZE_BYTES` (`25 MiB`), `MAX_DURATION_SECONDS` (`600s`), `24h` expiry, and `uploadLimiter` (`10 / 15 min` per IP) unchanged. Avoid leaving large test files in production.
+- **Deferred live checks:** Full 24-hour unplayed expiry & orphan cleanup live verification, full post-fix production `429` exhaustion repeat, phone rate-limit header inspection, and cross-connection IP counter inconsistency investigation.
 
 ---
 

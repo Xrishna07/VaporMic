@@ -2340,22 +2340,21 @@ the actual deployment. *(Pending live deployment.)*
   - **Not yet verified in live production:** Must confirm Railway's
     public HTTP edge overwrites client-supplied `X-Real-IP` and blocks
     untrusted direct access (TCP proxy disabled).
-- **Not yet deployed / pending live verification:** Railway free-plan
-  eligibility, billing/credits terms, `500 MB` persistent volume
-  availability & mount verification, Atlas connectivity, edge
-  HTTP→HTTPS redirect, exact `TRUST_PROXY` hop count, `statfs` accuracy
-  on mounted volume, Railway healthcheck behavior on `200 degraded`, and
-  Serverless idle-sleep interaction with the `60s` expiry worker.
+- **Production deployment & verification snapshot (`https://vapormic-app-production.up.railway.app/`, latest security commit `dbc7ccb`):**
+  - *Completed essential checks:* Railway deployment with MongoDB Atlas & persistent storage, GitHub automatic deployment, recording/upload/sharing/playback, First Listener Wins & session resume, cross-device playback, sender revocation & unauthorized deletion protection, storage persistence across restart/redeploy, abandoned playback session expiry & physical file cleanup, security headers & secure cookie attributes, rate-limit enforcement (prior to trusted-IP fix), `CLIENT_IP_SOURCE=x-real-ip` deployed with controlled IPv4 spoofing test (`59 → 58 → 57 → 56`), and preliminary independent-network client isolation.
+  - *Latest automated baseline:* Backend **`206/206`** (`18/18` files), Playwright E2E **`40/40`** *(prior to backend-only IP fix)*, frontend lint `0` errors / `1` pre-existing warning (`src/App.jsx:22`).
+  - *Observed Railway metrics:* CPU ~`0.002–0.004` cores, RAM ~`70–82 MB`, disk ~`33 MB`, `259` HTTP requests, avg `126 ms` / median `72.8 ms` / p90 `143 ms` / p99 `981 ms`.
+  - *Remaining limitations & deferred operational checks:* Full 24-hour unplayed expiry & orphan cleanup not separately verified live; cross-connection IP counter inconsistency not conclusively explained; phone rate-limit headers not directly inspected; full production `429` enforcement test not repeated after the `CLIENT_IP_SOURCE=x-real-ip` fix; long-term hosting cost & Serverless sleeping behavior require monitoring. Currently on **Railway Trial Plan** (`$5` credits, no payment method) — recurring free hosting eligibility and transition must be confirmed (do not guarantee permanent free hosting).
 
 **Dependencies:** Tasks 6.1--6.3 and Phase 5 completion.
 
 **Phase 6 exit criteria:** - \[x\] Production configuration is
-validated. *(Code-side complete; live env vars pending deployment.)* -
-\[ \] HTTPS and private audio delivery are configured. *(Code-side
-complete; live Railway edge HTTPS & `TRUST_PROXY` verification pending
-deployment.)* - \[x\] Basic monitoring is available. - \[ \] Deployment
-and operations procedures are documented and tested. *(Docs created &
-code-side verified; live deployment walk-through pending.)*
+validated. - \[x\] HTTPS and private audio delivery are configured. -
+\[x\] Basic monitoring is available. - \[x\] Deployment and operations
+procedures are documented and tested. *(Initial deployment and
+essential production verification complete; deferred operational checks
+and long-term trial-to-free hosting transition remain documented
+above.)*
 
 ### Phase 7 --- Measurement-driven scaling
 
@@ -2649,11 +2648,11 @@ after its exit criteria are met.
     -   [x] 5.2 Add concurrency tests
     -   [x] 5.3 Add frontend end-to-end tests
     -   [x] 5.4 Complete cross-browser verification and documentation
--   [ ] **Phase 6 --- Production readiness**
-    -   [ ] 6.1 Validate production configuration
-    -   [ ] 6.2 Configure HTTPS and private audio delivery
-    -   [ ] 6.3 Add monitoring and operational health information
-    -   [ ] 6.4 Write deployment and operations documentation
+-   [x] **Phase 6 --- Production readiness**
+    -   [x] 6.1 Validate production configuration
+    -   [x] 6.2 Configure HTTPS and private audio delivery
+    -   [x] 6.3 Add monitoring and operational health information
+    -   [x] 6.4 Write deployment and operations documentation
 -   [ ] **Phase 7 --- Measurement-driven scaling**
     -   [ ] 7.1 Measure performance and capacity
     -   [ ] 7.2 Introduce object storage only if measurements justify it

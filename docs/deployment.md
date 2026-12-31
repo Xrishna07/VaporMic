@@ -3,8 +3,9 @@
 This guide covers deploying VaporMic as a **single-service, same-origin Node.js application** (Option A) with **Express serving the built React frontend (`client/dist`) and `/api`**, **MongoDB Atlas** for note metadata, and a **persistent volume** for audio recordings.
 
 > **Status & Verification Notice**
-> - Steps marked **[Locally verified]** have been tested in the local repository (`main`, Node `v22.23.2`, MongoDB `8.2.3`, Vitest `201/201`+, Playwright E2E).
-> - Steps marked **[Pending live verification]** require confirmation against your live MongoDB Atlas cluster and Railway service. Do not assume free-plan credits, volume limits, Serverless requirements, billing terms, or restart/healthcheck behavior without verifying directly in the provider dashboards.
+> - **Initial deployment & essential production verification complete:** Live at **https://vapormic-app-production.up.railway.app/** (latest security commit: `dbc7ccb`).
+> - **Plan note:** Currently running on the **Railway Trial Plan** (`$5` credits, no payment method). Recurring free hosting eligibility and transition must be confirmed — do **not** treat permanent free hosting as guaranteed.
+> - Deferred operational checks (24-hour unplayed expiry/orphan cleanup live test, cross-connection IP counter explanation, phone rate-limit headers, full post-fix production 429 repeat, long-term cost & Serverless sleeping) remain explicitly marked below.
 
 ---
 
@@ -112,12 +113,12 @@ Configure these in the Railway service's **Variables** tab. **Never commit real 
   - If `TRUST_PROXY` is too low (e.g., `false` behind a proxy), `req.secure` stays `false` and **all** public traffic (including `GET /`) returns `403`.
   - If `TRUST_PROXY` is too high, spoofed `X-Forwarded-For` / `X-Forwarded-Proto` headers can bypass per-IP rate limiting or the HTTPS guard.
   - Determine the exact proxy hop count from your live Railway deployment and verify both `GET /` (`200` over HTTPS with `Strict-Transport-Security`) and `req.ip` rate-limit behavior.
-- **Rate-limit client IP identification (`CLIENT_IP_SOURCE=x-real-ip`) **[Pending live verification]**:**
-  - In earlier live Railway testing with `TRUST_PROXY=1` and default `express` key generation, spoofed `X-Forwarded-For` values opened fresh rate-limit buckets.
-  - Opt-in `CLIENT_IP_SOURCE=x-real-ip` (requires `NODE_ENV=production` and positive `TRUST_PROXY`, e.g., `1`) reads **only** a single `net.isIP()`-validated `X-Real-IP` header normalized via `ipKeyGenerator()` (`IPv6 /56` + `::ffff:` IPv4-mapped).
-  - **Trust boundary requirement:** Relying on `X-Real-IP` depends strictly on Railway's public HTTP edge overwriting any client-supplied `X-Real-IP` header and preventing untrusted direct access to the container (keep TCP proxy disabled and avoid untrusted private-network callers).
-  - **Fallback trade-off:** Missing, duplicate, or malformed `X-Real-IP` values never fall back to `req.ip` or `X-Forwarded-For`; they share one conservative bucket (`invalid-x-real-ip`).
-  - **Do not treat this as verified until live production testing passes:** send sequential requests with different spoofed `X-Forwarded-For` values **and** a spoofed `X-Real-IP`, confirming `ratelimit-remaining` decrements on a single bucket (`59 → 58 → 57 → 56`).
+- **Rate-limit client IP identification (`CLIENT_IP_SOURCE=x-real-ip`):**
+  - Deployed in production (`dbc7ccb`) with `TRUST_PROXY=1` and TCP proxy disabled.
+  - Controlled IPv4 spoofing test passed with counters decrementing sequentially: **`59 → 58 → 57 → 56`**; preliminary independent-network client isolation test passed.
+  - *Remaining caveats:* Cross-connection IP counter inconsistency is not conclusively explained, phone rate-limit headers were not directly inspected, and a full post-fix production `429` exhaustion test has not been repeated yet.
+  - Opt-in `CLIENT_IP_SOURCE=x-real-ip` requires `NODE_ENV=production` and positive `TRUST_PROXY`, reading **only** a single `net.isIP()`-validated `X-Real-IP` header normalized via `ipKeyGenerator()` (`IPv6 /56` + `::ffff:` IPv4-mapped). Relying on `X-Real-IP` depends on Railway's public HTTP edge overwriting client-supplied headers and blocking untrusted direct access.
+  - Missing, duplicate, or malformed `X-Real-IP` values share one conservative bucket (`invalid-x-real-ip`) rather than falling back to `req.ip` or `X-Forwarded-For`.
 
 ---
 
@@ -143,20 +144,22 @@ Verify in Railway's dashboard how it interprets HTTP `200` / `503` healthchecks 
 
 ---
 
-## 9. Live Deployment Verification Checklist **[Pending live verification]**
+## 9. Live Deployment Verification Results
 
-Run every item below after your first live Railway deployment:
+### Completed Essential Production Checks (`https://vapormic-app-production.up.railway.app/`, commit `dbc7ccb`)
+- [x] Successful Railway deployment with MongoDB Atlas and persistent storage.
+- [x] GitHub automatic deployment verified.
+- [x] Recording, upload, sharing, and playback verified.
+- [x] First Listener Wins and session resume verified.
+- [x] Cross-device playback verified.
+- [x] Sender revocation and unauthorized deletion protection verified.
+- [x] Storage persistence across restart and redeployment verified.
+- [x] Abandoned playback session expiry and physical file cleanup verified.
+- [x] Production security headers and secure cookie attributes verified.
+- [x] Rate-limit enforcement verified prior to trusted-IP fix; `CLIENT_IP_SOURCE=x-real-ip` deployed with controlled IPv4 spoofing test (`59 → 58 → 57 → 56`) and preliminary independent-network isolation test passing.
+- [x] Latest automated regression baseline: `206/206` backend tests (`18/18` files), frontend lint `0` errors / `1` pre-existing warning.
 
-- [ ] Build succeeds via `npm run build:prod` with `NODE_ENV=production` and Node `^22.12.0`.
-- [ ] Startup logs confirm `Listening on port <port> (production)` (no `http://localhost:`), Atlas connection succeeded, and no missing-build/storage errors.
-- [ ] `GET /api/health` returns `200` with `database: "connected"` and `storage: { status: "ok", writable: true, capacity: "ok" }`.
-- [ ] Direct HTTP request redirects to HTTPS (or verify edge redirect); HTTPS `GET /` and direct `GET /listen/<id>` return `200` HTML with `Cache-Control: no-cache`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Permissions-Policy: microphone=(self), camera=(), geolocation=()`, and `Strict-Transport-Security: max-age=31536000`.
-- [ ] Fingerprinted `/assets/*.js` and `.css` return `Cache-Control: public, max-age=31536000, immutable`; missing assets and `/uploads/*` return JSON `404`.
-- [ ] Recording, preview, and upload succeed over HTTPS on Chrome, Edge, Brave, and Firefox (confirm `1000ms` Firefox warmup captures immediate speech).
-- [ ] Share link opens directly and refreshes cleanly on another device/network.
-- [ ] DevTools confirms `vapormic_sender` and `vapormic_playback` cookies have `HttpOnly`, `Secure`, `SameSite=Lax`, and trailing-slash `Path=/api/notes/<id>/`.
-- [ ] Second independent listener is rejected with neutral `Voice Note Unavailable`.
-- [ ] Sender revocation succeeds (`200`) from the original browser and fails (`404`) from another browser.
-- [ ] Persistent volume survival: upload a note, restart/redeploy Railway, confirm the note still loads and plays.
-- [ ] `GET /api/health` and logs confirm zero leaked tokens, cookies, note IDs, DB URIs, or filesystem paths.
-- [ ] Confirm monthly resource consumption, Railway free-plan eligibility, volume usage, and Serverless idle-sleep behavior match your `₹0` monthly budget.
+### Deferred / Ongoing Operational Checks
+- [ ] Full 24-hour unplayed expiry and orphan cleanup (not separately verified live).
+- [ ] Full production rate-limit `429` enforcement repeat after `CLIENT_IP_SOURCE=x-real-ip` fix, phone rate-limit header inspection, and conclusive explanation of cross-connection IP counter inconsistency.
+- [ ] Long-term hosting cost, Serverless sleeping behavior, and transition from Railway Trial Plan (`$5` credits, no payment method) to confirmed recurring free hosting (permanent free hosting is not guaranteed).

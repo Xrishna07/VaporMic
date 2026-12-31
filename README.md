@@ -2,6 +2,17 @@
 
 > **Temporary, Single-Listen Voice Notes**
 > Record a short voice note anonymously, share a one-time link, and let the server remove its stored copy after playback, sender revocation, or 24-hour expiry.
+>
+> **Live Deployment:** https://vapormic-app-production.up.railway.app/ *(Single-service Railway deployment with MongoDB Atlas and persistent storage; latest security commit: `dbc7ccb`.)*
+
+---
+
+## Production Status & Verification Snapshot
+
+- **Verified live:** Railway deployment with MongoDB Atlas & persistent volume, GitHub automatic deployment, recording/upload/share/playback, First Listener Wins & session resume, cross-device playback, sender revocation & unauthorized deletion protection, storage persistence across restart/redeploy, abandoned playback session expiry & physical file cleanup, security headers & secure cookies, rate-limit enforcement (prior to trusted-IP fix), `CLIENT_IP_SOURCE=x-real-ip` deployed with controlled IPv4 spoofing test (`remaining`: `59 → 58 → 57 → 56`), and preliminary independent-network client isolation.
+- **Latest automated tests:** Backend **`206/206`** (`18/18` files), Playwright E2E **`40/40`** *(prior to `CLIENT_IP_SOURCE` backend-only change)*, frontend lint `0` errors / `1` pre-existing warning (`src/App.jsx:22`).
+- **Observed Railway metrics snapshot:** CPU ~`0.002–0.004` cores, RAM ~`70–82 MB`, disk ~`33 MB`, `259` HTTP requests, latency avg `126 ms` / median `72.8 ms` / p90 `143 ms` / p99 `981 ms`.
+- **Plan & remaining caveats:** Currently on **Railway Trial Plan** (`$5` credits, no payment method) — recurring free hosting eligibility and transition must be confirmed (permanent free hosting is **not** guaranteed). Full 24-hour unplayed expiry/orphan cleanup, cross-connection IP counter inconsistency, phone rate-limit headers, full post-fix production rate-limit exhaustion test, and long-term cost / Serverless sleeping behavior remain unverified or under monitoring. See [docs/deployment.md](docs/deployment.md) and [docs/operations.md](docs/operations.md).
 
 ---
 
